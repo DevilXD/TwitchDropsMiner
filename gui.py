@@ -1007,6 +1007,10 @@ class ChannelList:
         for iid in self._table.tag_has("watching"):
             self._table.item(iid, tags='')
 
+    def configure_theme(self, *, bg: str, fg: str):
+        # the watched channel's row highlight needs to stay readable in both themes
+        self._table.tag_configure("watching", background=bg, foreground=fg)
+
     def set_watching(self, channel: Channel):
         self.clear_watching()
         iid = channel.iid
@@ -1312,10 +1316,8 @@ class InventoryOverview:
         self._canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
         self._canvas.bind("<Configure>", self._canvas_update)
         self._main_frame = ttk.Frame(self._canvas)
-        self._canvas.bind(
-            "<Enter>", lambda e: self._canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        )
-        self._canvas.bind("<Leave>", lambda e: self._canvas.unbind_all("<MouseWheel>"))
+        self._canvas.bind("<Enter>", self._bind_mousewheel)
+        self._canvas.bind("<Leave>", self._unbind_mousewheel)
         self._canvas.create_window(0, 0, anchor="nw", window=self._main_frame)
         self._campaigns: dict[DropsCampaign, CampaignDisplay] = {}
         self._drops: dict[str, ttk.Label] = {}
@@ -1380,8 +1382,25 @@ class InventoryOverview:
         self._canvas.update_idletasks()
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
 
+    # NOTE: Tk 8.6 on X11 reports the mouse wheel as Button-4 (up) and Button-5 (down)
+    # instead of the MouseWheel event, so these need to be bound as well
+    _WHEEL_EVENTS = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+
+    def _bind_mousewheel(self, event: tk.Event[tk.Canvas]) -> None:
+        for sequence in self._WHEEL_EVENTS:
+            self._canvas.bind_all(sequence, self._on_mousewheel)
+
+    def _unbind_mousewheel(self, event: tk.Event[tk.Canvas]) -> None:
+        for sequence in self._WHEEL_EVENTS:
+            self._canvas.unbind_all(sequence)
+
     def _on_mousewheel(self, event: tk.Event[tk.Misc]):
-        delta = -1 if event.delta > 0 else 1
+        if event.num == 4:
+            delta = -1
+        elif event.num == 5:
+            delta = 1
+        else:
+            delta = -1 if event.delta > 0 else 1
         state: int = event.state if isinstance(event.state, int) else 0
         if state & 1:
             scroll = self._canvas.xview_scroll
@@ -1933,10 +1952,12 @@ class SettingsPanel:
                     [Desktop Entry]
                     Type=Application
                     Name=Twitch Drops Miner
-                    Description=Mine timed drops on Twitch
+                    Comment=Mine timed drops on Twitch
                     Exec=sh -c '{self._get_autostart_path()}'
                     """
                 )
+                # the autostart folder doesn't exist by default on every distro
+                autostart_file.parent.mkdir(parents=True, exist_ok=True)
                 with autostart_file.open('w', encoding="utf8") as file:
                     file.write(file_contents)
             else:
@@ -2286,9 +2307,6 @@ class GUIManager:
         help_frame = ttk.Frame(root_frame, padding=8)
         self.help = HelpTab(self, help_frame)
         self.tabs.add_tab(help_frame, name=_("gui", "tabs", "help"))
-        # clamp minimum window size (update geometry first)
-        root.update_idletasks()
-        root.minsize(width=root.winfo_reqwidth(), height=root.winfo_reqheight())
         # register logging handler
         self._handler = _TKOutputHandler(self)
         self._handler.setFormatter(OUTPUT_FORMATTER)
@@ -2670,6 +2688,8 @@ class GUIManager:
         )
         # Inventory canvas
         self.inv.configure_theme(bg=bg)
+        # Channel list - watched channel highlight
+        self.channels.configure_theme(bg=border if dark else "gray70", fg=fg)
 
         # Tk option database for selection/popup list readability (affects Tk-backed widgets)
         # Global selection colors and listbox defaults (covers Combobox dropdown)
@@ -2706,6 +2726,10 @@ class GUIManager:
         else:
             # Reset to system default title bar color
             self._set_title_bar_color(0xFFFFFFFF)
+        # The theme affects widget sizes, so the minimum window size has to be clamped
+        # only after it's been applied (update geometry first)
+        self._root.update_idletasks()
+        self._root.minsize(width=self._root.winfo_reqwidth(), height=self._root.winfo_reqheight())
 
 
 ###################
