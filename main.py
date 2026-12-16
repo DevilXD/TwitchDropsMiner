@@ -196,9 +196,9 @@ if __name__ == "__main__":
         client.gui.close_window()
         sys.exit(exit_status)
 
+    # use lock_file to check if we're not already running
+    success, file = lock_file(LOCK_PATH)
     try:
-        # use lock_file to check if we're not already running
-        success, file = lock_file(LOCK_PATH)
         if not success:
             # already running - exit
             sys.exit(3)

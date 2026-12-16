@@ -854,9 +854,11 @@ class Twitch:
                 ordered_channels = ordered_channels[:MAX_CHANNELS]
                 if to_remove_channels:
                     # tracked channels and gui were cleared earlier, so no need to do it here
-                    # just make sure to unsubscribe from their topics
+                    # just make sure to unsubscribe from their topics, and cancel pending
+                    # online checks, so that they can't switch to a channel we don't track anymore
                     to_remove_topics = []
                     for channel in to_remove_channels:
+                        channel.cancel_online_check()
                         to_remove_topics.append(
                             WebsocketTopic.as_str("Channel", "StreamState", channel.id)
                         )
