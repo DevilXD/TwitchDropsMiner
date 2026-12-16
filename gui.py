@@ -1339,8 +1339,9 @@ class InventoryOverview:
             and (campaign.active or upcoming and campaign.upcoming or expired and campaign.expired)
             and (
                 excluded or (
+                    # matches the miner's game selection, where the exclude list always wins
                     campaign.game.name not in self._settings.exclude
-                    and not priority_only or campaign.game.name in self._settings.priority
+                    and (not priority_only or campaign.game.name in self._settings.priority)
                 )
             )
             and (finished or not campaign.finished)
