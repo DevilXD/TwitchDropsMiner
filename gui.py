@@ -18,7 +18,9 @@ from tkinter.font import Font, nametofont
 from functools import partial, cached_property
 from datetime import datetime, timedelta, timezone
 from tkinter import Tk, ttk, StringVar, DoubleVar, IntVar
-from typing import Any, Union, Tuple, TypedDict, NoReturn, Generic, TYPE_CHECKING
+from typing import (
+    Any, Union, Tuple, Literal, TypedDict, NoReturn, Generic, TYPE_CHECKING
+)
 
 import pystray
 from yarl import URL
@@ -64,6 +66,67 @@ if TYPE_CHECKING:
 logger = logging.getLogger("TwitchDrops")
 TK_PADDING = Union[int, Tuple[int, int], Tuple[int, int, int], Tuple[int, int, int, int]]
 DIGITS = ceil(log10(WS_TOPICS_LIMIT))
+# inner padding of the section frames, and the gap between them
+SECTION_PADDING = (8, 2, 8, 6)
+SECTION_GAP = 3
+
+
+@dataclass(frozen=True)
+class Palette:
+    background: str  # window and tab background
+    surface: str  # cards, buttons and table headers
+    field: str  # entries, lists and tables
+    border: str
+    foreground: str
+    muted: str  # secondary text
+    accent: str  # primary buttons, progress bars, focus
+    accent_active: str
+    accent_foreground: str
+    selection: str
+    selection_foreground: str
+    highlight: str  # hover background, watched channel, progress bar trough
+    link: str
+    success: str
+    warning: str
+    danger: str
+
+
+LIGHT_PALETTE = Palette(
+    background="#f4f4f7",
+    surface="#ffffff",
+    field="#ffffff",
+    border="#d4d4dc",
+    foreground="#1f1f23",
+    muted="#6b6b78",
+    accent="#9146ff",
+    accent_active="#772ce8",
+    accent_foreground="#ffffff",
+    selection="#e3d6ff",
+    selection_foreground="#1f1f23",
+    highlight="#efe8ff",
+    link="#6e2ee0",
+    success="#1a7f37",
+    warning="#9a6700",
+    danger="#cf222e",
+)
+DARK_PALETTE = Palette(
+    background="#18181b",
+    surface="#1f1f23",
+    field="#232328",
+    border="#3a3a44",
+    foreground="#efeff1",
+    muted="#a3a3b0",
+    accent="#9146ff",
+    accent_active="#a970ff",
+    accent_foreground="#ffffff",
+    selection="#45307a",
+    selection_foreground="#ffffff",
+    highlight="#2e2640",
+    link="#bf94ff",
+    success="#4cc38a",
+    warning="#e3b341",
+    danger="#ff6b6b",
+)
 
 
 ######################
@@ -201,11 +264,12 @@ class PaddedListbox(tk.Listbox):
         self._frame.rowconfigure(0, weight=1)
         self._frame.columnconfigure(0, weight=1)
         super().__init__(self._frame)
-        # mimic default listbox style with sunken relief and borderwidth of 1
+        # use a flat look with a thin border, that's colored by the theme
         if "relief" not in kwargs:
-            kwargs["relief"] = "sunken"
+            kwargs["relief"] = "flat"
         if "borderwidth" not in kwargs:
-            kwargs["borderwidth"] = 1
+            kwargs["borderwidth"] = 0
+        self._frame.configure(highlightthickness=1)
         self.configure(*args, padding=padding, **kwargs)
 
     def grid(self, *args, **kwargs):
@@ -271,9 +335,10 @@ class PaddedListbox(tk.Listbox):
         # because 'config = configure' makes mypy complain
         self.configure(*args, **kwargs)
 
-    def configure_theme(self, *, bg: str, fg: str, sel_bg: str, sel_fg: str):
+    def configure_theme(self, *, bg: str, fg: str, sel_bg: str, sel_fg: str, border: str):
         # Apply basic colors for dark/light mode
         super().config(bg=bg, fg=fg, selectbackground=sel_bg, selectforeground=sel_fg)
+        self._frame.configure(highlightbackground=border, highlightcolor=border)
 
 
 class MouseOverLabel(ttk.Label):
@@ -362,6 +427,25 @@ class LinkLabel(ttk.Label):
         self.bind("<ButtonRelease-1>", lambda e: webopen(self._link))
 
 
+class Separator(ttk.Frame):
+    """
+    A thin line in the theme's border color.
+    Used instead of ttk.Separator, which is drawn with a 3D look by the 'clam' theme.
+    """
+    def __init__(
+        self,
+        master: tk.Misc,
+        *args: Any,
+        orient: Literal["horizontal", "vertical"] = "horizontal",
+        **kwargs: Any,
+    ) -> None:
+        if orient == "horizontal":
+            kwargs.setdefault("height", 1)
+        else:
+            kwargs.setdefault("width", 1)
+        super().__init__(master, *args, style="Line.TFrame", **kwargs)
+
+
 class SelectMenu(tk.Menubutton, Generic[_T]):
     def __init__(
         self,
@@ -436,8 +520,10 @@ class SelectCombobox(ttk.Combobox):
 
 class StatusBar:
     def __init__(self, manager: GUIManager, master: ttk.Widget):
-        frame = ttk.LabelFrame(master, text=_("gui", "status", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=0, row=0, columnspan=3, sticky="nsew", padx=2)
+        frame = ttk.LabelFrame(master, text=_("gui", "status", "name"), padding=SECTION_PADDING)
+        frame.grid(
+            column=0, row=0, columnspan=3, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         self._label = ttk.Label(frame)
         self._label.grid(column=0, row=0, sticky="nsew")
 
@@ -455,8 +541,8 @@ class _WSEntry(TypedDict):
 
 class WebsocketStatus:
     def __init__(self, manager: GUIManager, master: ttk.Widget):
-        frame = ttk.LabelFrame(master, text=_("gui", "websocket", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=0, row=1, sticky="nsew", padx=2)
+        frame = ttk.LabelFrame(master, text=_("gui", "websocket", "name"), padding=SECTION_PADDING)
+        frame.grid(column=0, row=1, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP)
         self._status_var = StringVar(frame)
         self._topics_var = StringVar(frame)
         ttk.Label(
@@ -528,13 +614,17 @@ class LoginForm:
     def __init__(self, manager: GUIManager, master: ttk.Widget):
         self._manager = manager
         self._var = StringVar(master)
-        frame = ttk.LabelFrame(master, text=_("gui", "login", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=1, row=1, sticky="nsew", padx=2)
+        frame = ttk.LabelFrame(master, text=_("gui", "login", "name"), padding=SECTION_PADDING)
+        frame.grid(column=1, row=1, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP)
         frame.columnconfigure(0, weight=2)
         frame.columnconfigure(1, weight=1)
         frame.rowconfigure(4, weight=1)
-        ttk.Label(frame, text=_("gui", "login", "labels")).grid(column=0, row=0)
-        ttk.Label(frame, textvariable=self._var, justify="center").grid(column=1, row=0)
+        ttk.Label(
+            frame, text=_("gui", "login", "labels"), style="Muted.TLabel"
+        ).grid(column=0, row=0, sticky="w")
+        ttk.Label(
+            frame, textvariable=self._var, justify="left", style="Bold.TLabel"
+        ).grid(column=1, row=0, sticky="w", padx=(6, 0))
         self._login_entry = PlaceholderEntry(frame, placeholder=_("gui", "login", "username"))
         # self._login_entry.grid(column=0, row=1, columnspan=2)
         self._pass_entry = PlaceholderEntry(
@@ -546,9 +636,13 @@ class LoginForm:
 
         self._confirm = asyncio.Event()
         self._button = ttk.Button(
-            frame, text=_("gui", "login", "button"), command=self._confirm.set, state="disabled"
+            frame,
+            text=_("gui", "login", "button"),
+            command=self._confirm.set,
+            state="disabled",
+            style="Accent.TButton",
         )
-        self._button.grid(column=0, row=4, columnspan=2)
+        self._button.grid(column=0, row=4, columnspan=2, pady=(8, 0))
         self.update(_("gui", "login", "logged_out"), None)
 
     def clear(self, login: bool = False, password: bool = False, token: bool = False):
@@ -655,54 +749,63 @@ class CampaignProgress:
             },
         }
         self._frame = frame = ttk.LabelFrame(
-            master, text=_("gui", "progress", "name"), padding=(4, 0, 4, 4)
+            master, text=_("gui", "progress", "name"), padding=SECTION_PADDING
         )
-        frame.grid(column=0, row=2, columnspan=2, sticky="nsew", padx=2)
-        frame.columnconfigure(0, weight=2)
-        frame.columnconfigure(1, weight=1)
+        frame.grid(
+            column=0, row=2, columnspan=2, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
+        frame.columnconfigure(0, weight=1)
         game_campaign = ttk.Frame(frame)
-        game_campaign.grid(column=0, row=0, columnspan=2, sticky="nsew")
-        game_campaign.columnconfigure(0, weight=1)
-        game_campaign.columnconfigure(1, weight=1)
-        ttk.Label(game_campaign, text=_("gui", "progress", "game")).grid(column=0, row=0)
-        ttk.Label(game_campaign, textvariable=self._vars["campaign"]["game"]).grid(column=0, row=1)
-        ttk.Label(game_campaign, text=_("gui", "progress", "campaign")).grid(column=1, row=0)
-        ttk.Label(game_campaign, textvariable=self._vars["campaign"]["name"]).grid(column=1, row=1)
+        game_campaign.grid(column=0, row=0, columnspan=3, sticky="nsew", pady=(0, 4))
+        game_campaign.columnconfigure(0, weight=1, uniform="game_campaign")
+        game_campaign.columnconfigure(1, weight=1, uniform="game_campaign")
         ttk.Label(
-            frame, text=_("gui", "progress", "campaign_progress")
-        ).grid(column=0, row=2, rowspan=2)
-        ttk.Label(frame, textvariable=self._vars["campaign"]["percentage"]).grid(column=1, row=2)
-        ttk.Label(frame, textvariable=self._vars["campaign"]["remaining"]).grid(column=1, row=3)
-        ttk.Progressbar(
-            frame,
-            mode="determinate",
-            length=self.BAR_LENGTH,
-            maximum=1,
-            variable=self._vars["campaign"]["progress"],
-        ).grid(column=0, row=4, columnspan=2)
-        ttk.Separator(
+            game_campaign, text=_("gui", "progress", "game"), style="Muted.TLabel"
+        ).grid(column=0, row=0, sticky="w")
+        ttk.Label(
+            game_campaign, textvariable=self._vars["campaign"]["game"], style="Bold.TLabel"
+        ).grid(column=0, row=1, sticky="w")
+        ttk.Label(
+            game_campaign, text=_("gui", "progress", "campaign"), style="Muted.TLabel"
+        ).grid(column=1, row=0, sticky="w", padx=(8, 0))
+        ttk.Label(
+            game_campaign, textvariable=self._vars["campaign"]["name"], style="Bold.TLabel"
+        ).grid(column=1, row=1, sticky="w", padx=(8, 0))
+        self._progress_rows(frame, 1, _("gui", "progress", "campaign_progress"), "campaign")
+        Separator(
             frame, orient="horizontal"
-        ).grid(row=5, columnspan=2, sticky="ew", pady=(4, 0))
-        ttk.Label(frame, text=_("gui", "progress", "drop")).grid(column=0, row=6, columnspan=2)
+        ).grid(column=0, row=3, columnspan=3, sticky="ew", pady=(10, 6))
         ttk.Label(
-            frame, textvariable=self._vars["drop"]["rewards"]
-        ).grid(column=0, row=7, columnspan=2)
+            frame, text=_("gui", "progress", "drop"), style="Muted.TLabel"
+        ).grid(column=0, row=4, columnspan=3, sticky="w")
         ttk.Label(
-            frame, text=_("gui", "progress", "drop_progress")
-        ).grid(column=0, row=8, rowspan=2)
-        ttk.Label(frame, textvariable=self._vars["drop"]["percentage"]).grid(column=1, row=8)
-        ttk.Label(frame, textvariable=self._vars["drop"]["remaining"]).grid(column=1, row=9)
-        ttk.Progressbar(
-            frame,
-            mode="determinate",
-            length=self.BAR_LENGTH,
-            maximum=1,
-            variable=self._vars["drop"]["progress"],
-        ).grid(column=0, row=10, columnspan=2)
+            frame, textvariable=self._vars["drop"]["rewards"], style="Bold.TLabel"
+        ).grid(column=0, row=5, columnspan=3, sticky="w", pady=(0, 4))
+        self._progress_rows(frame, 6, _("gui", "progress", "drop_progress"), "drop")
         self._drop: TimedDrop | None = None
         self._seconds: int = 0
         self._timer_task: asyncio.Task[None] | None = None
         self.display(None)
+
+    def _progress_rows(
+        self, frame: tk.Misc, row: int, caption: str, kind: Literal["campaign", "drop"]
+    ) -> None:
+        # caption on the left, percentage and remaining time on the right, bar underneath
+        progress_vars: _BaseVars = self._vars[kind]
+        ttk.Label(frame, text=caption, style="Muted.TLabel").grid(column=0, row=row, sticky="w")
+        ttk.Label(
+            frame, textvariable=progress_vars["percentage"], style="Bold.TLabel"
+        ).grid(column=1, row=row, sticky="e")
+        ttk.Label(
+            frame, textvariable=progress_vars["remaining"], style="Muted.TLabel"
+        ).grid(column=2, row=row, sticky="e", padx=(12, 0))
+        ttk.Progressbar(
+            frame,
+            mode="determinate",
+            length=self.BAR_LENGTH,
+            maximum=1,
+            variable=progress_vars["progress"],
+        ).grid(column=0, row=row + 1, columnspan=3, sticky="ew", pady=(4, 0))
 
     def _divmod(self, minutes: int) -> tuple[int, int]:
         if self._seconds < 60 and minutes > 0:
@@ -800,8 +903,10 @@ class CampaignProgress:
 
 class ConsoleOutput:
     def __init__(self, manager: GUIManager, master: ttk.Widget):
-        frame = ttk.LabelFrame(master, text=_("gui", "output"), padding=(4, 0, 4, 4))
-        frame.grid(column=0, row=3, columnspan=3, sticky="nsew", padx=2)
+        frame = ttk.LabelFrame(master, text=_("gui", "output"), padding=SECTION_PADDING)
+        frame.grid(
+            column=0, row=3, columnspan=3, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         # tell master frame that the containing row can expand
         master.rowconfigure(3, weight=1)
         frame.rowconfigure(0, weight=1)  # let the frame expand
@@ -811,8 +916,13 @@ class ConsoleOutput:
         self._text = tk.Text(
             frame,
             width=52,
-            height=10,
+            height=8,
             wrap="none",
+            padx=6,
+            pady=4,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=1,
             state="disabled",
             exportselection=False,
             xscrollcommand=xscroll.set,
@@ -833,7 +943,7 @@ class ConsoleOutput:
         self._text.see("end")  # scroll to the newly added line
         self._text.config(state="disabled")
 
-    def configure_theme(self, *, bg: str, fg: str, sel_bg: str, sel_fg: str):
+    def configure_theme(self, *, bg: str, fg: str, sel_bg: str, sel_fg: str, border: str):
         # Apply colors to the Tk Text widget used for console output
         self._text.config(
             bg=bg,
@@ -841,6 +951,8 @@ class ConsoleOutput:
             insertbackground=fg,
             selectbackground=sel_bg,
             selectforeground=sel_fg,
+            highlightbackground=border,
+            highlightcolor=border,
         )
 
 
@@ -852,8 +964,10 @@ class _Buttons(TypedDict):
 class ChannelList:
     def __init__(self, manager: GUIManager, master: ttk.Widget):
         self._manager = manager
-        frame = ttk.LabelFrame(master, text=_("gui", "channels", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=2, row=1, rowspan=2, sticky="nsew", padx=2)
+        frame = ttk.LabelFrame(master, text=_("gui", "channels", "name"), padding=SECTION_PADDING)
+        frame.grid(
+            column=2, row=1, rowspan=2, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         # tell master frame that the containing column can expand
         master.columnconfigure(2, weight=1)
         frame.rowconfigure(1, weight=1)
@@ -865,10 +979,11 @@ class ChannelList:
                 buttons_frame,
                 text=_("gui", "channels", "switch"),
                 state="disabled",
+                style="Accent.TButton",
                 command=manager._twitch.state_change(State.CHANNEL_SWITCH),
             ),
         }
-        buttons_frame.grid(column=0, row=0, columnspan=2)
+        buttons_frame.grid(column=0, row=0, columnspan=2, pady=(0, 6))
         self._buttons["switch"].grid(column=0, row=0)
         scroll = ttk.Scrollbar(frame, orient="vertical")
         self._table = table = ttk.Treeview(
@@ -1253,10 +1368,11 @@ class InventoryOverview:
         manager.tabs.add_view_event(self._on_tab_switched)
         # Filtering options
         filter_frame = ttk.LabelFrame(
-            master, text=_("gui", "inventory", "filter", "name"), padding=(4, 0, 4, 4)
+            master, text=_("gui", "inventory", "filter", "name"), padding=SECTION_PADDING
         )
         LABEL_SPACING = 20
         filter_frame.grid(column=0, row=0, columnspan=2, sticky="nsew")
+        filter_frame.columnconfigure(11, weight=1)
         ttk.Label(
             filter_frame, text=_("gui", "inventory", "filter", "show"), padding=(0, 0, 10, 0)
         ).grid(column=0, row=0)
@@ -1302,11 +1418,16 @@ class InventoryOverview:
             padding=(0, 0, LABEL_SPACING, 0),
         ).grid(column=(icolumn := icolumn + 1), row=0)
         ttk.Button(
-            filter_frame, text=_("gui", "inventory", "filter", "refresh"), command=self.refresh
-        ).grid(column=(icolumn := icolumn + 1), row=0)
+            filter_frame,
+            text=_("gui", "inventory", "filter", "refresh"),
+            command=self.refresh,
+            style="Accent.TButton",
+        ).grid(column=(icolumn := icolumn + 1), row=0, sticky="e")
         # Inventory view
-        self._canvas = tk.Canvas(master, scrollregion=(0, 0, 0, 0))
-        self._canvas.grid(column=0, row=1, sticky="nsew")
+        self._canvas = tk.Canvas(
+            master, scrollregion=(0, 0, 0, 0), highlightthickness=0, borderwidth=0
+        )
+        self._canvas.grid(column=0, row=1, sticky="nsew", pady=(SECTION_GAP * 2, 0))
         master.rowconfigure(1, weight=1)
         master.columnconfigure(0, weight=1)
         xscroll = ttk.Scrollbar(master, orient="horizontal", command=self._canvas.xview)
@@ -1318,7 +1439,10 @@ class InventoryOverview:
         self._main_frame = ttk.Frame(self._canvas)
         self._canvas.bind("<Enter>", self._bind_mousewheel)
         self._canvas.bind("<Leave>", self._unbind_mousewheel)
-        self._canvas.create_window(0, 0, anchor="nw", window=self._main_frame)
+        self._main_frame.columnconfigure(0, weight=1)
+        self._canvas_window = self._canvas.create_window(
+            0, 0, anchor="nw", window=self._main_frame
+        )
         self._campaigns: dict[DropsCampaign, CampaignDisplay] = {}
         self._drops: dict[str, ttk.Label] = {}
 
@@ -1357,29 +1481,35 @@ class InventoryOverview:
             self.refresh()
 
     def get_status(self, campaign: DropsCampaign) -> tuple[str, str]:
+        # returns the status text and the label style to show it with
         if campaign.active:
             status_text: str = _("gui", "inventory", "status", "active")
-            status_color: str = "green"
+            status_style: str = "Success.Card.TLabel"
         elif campaign.upcoming:
             status_text = _("gui", "inventory", "status", "upcoming")
-            status_color = "goldenrod"
+            status_style = "Warning.Card.TLabel"
         else:
             status_text = _("gui", "inventory", "status", "expired")
-            status_color = "red"
-        return (status_text, status_color)
+            status_style = "Danger.Card.TLabel"
+        return (status_text, status_style)
 
     def refresh(self):
         for campaign in self._campaigns:
             # status
             status_label = self._campaigns[campaign]["status"]
-            status_text, status_color = self.get_status(campaign)
-            status_label.config(text=status_text, foreground=status_color)
+            status_text, status_style = self.get_status(campaign)
+            status_label.config(text=status_text, style=status_style)
             # visibility
             self._update_visibility(campaign)
         self._canvas_update()
 
     def _canvas_update(self, event: tk.Event[tk.Canvas] | None = None):
         self._canvas.update_idletasks()
+        # stretch the campaign cards over the whole width, unless they need more space than that
+        self._canvas.itemconfigure(
+            self._canvas_window,
+            width=max(self._canvas.winfo_width(), self._main_frame.winfo_reqwidth()),
+        )
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
 
     # NOTE: Tk 8.6 on X11 reports the mouse wheel as Button-4 (up) and Button-5 (down)
@@ -1409,21 +1539,25 @@ class InventoryOverview:
         scroll(delta, "units")
 
     async def add_campaign(self, campaign: DropsCampaign) -> None:
-        campaign_frame = ttk.Frame(self._main_frame, relief="ridge", borderwidth=1, padding=4)
-        campaign_frame.grid(column=0, row=len(self._campaigns), sticky="nsew", pady=3)
+        campaign_frame = ttk.Frame(self._main_frame, style="Card.TFrame", padding=10)
+        campaign_frame.grid(column=0, row=len(self._campaigns), sticky="nsew", pady=(0, 8))
         campaign_frame.rowconfigure(4, weight=1)
         campaign_frame.columnconfigure(1, weight=1)
         campaign_frame.columnconfigure(3, weight=10000)
         # Name
         ttk.Label(
-            campaign_frame, text=campaign.name, takefocus=False, width=45
-        ).grid(column=0, row=0, columnspan=2, sticky="w")
+            campaign_frame,
+            text=campaign.name,
+            takefocus=False,
+            width=45,
+            style="Title.Card.TLabel",
+        ).grid(column=0, row=0, columnspan=2, sticky="w", pady=(0, 6))
         # Status
-        status_text, status_color = self.get_status(campaign)
+        status_text, status_style = self.get_status(campaign)
         status_label = ttk.Label(
-            campaign_frame, text=status_text, takefocus=False, foreground=status_color
+            campaign_frame, text=status_text, takefocus=False, style=status_style
         )
-        status_label.grid(column=1, row=1, sticky="w", padx=4)
+        status_label.grid(column=1, row=1, sticky="w", padx=8)
         # NOTE: We have to save the campaign's frame and status before any awaits happen,
         # otherwise the len(self._campaigns) call may overwrite an existing frame,
         # if the campaigns are added concurrently.
@@ -1442,26 +1576,27 @@ class InventoryOverview:
             ),
             reverse=campaign.upcoming,
             takefocus=False,
-        ).grid(column=1, row=2, sticky="w", padx=4)
-        # Linking status
+            style="Card.TLabel",
+        ).grid(column=1, row=2, sticky="w", padx=8)
+        # Linking status - links to the campaign page if the account isn't linked yet
+        link_label: ttk.Label
         if campaign.eligible:
-            link_kwargs = {
-                "style": '',
-                "text": _("gui", "inventory", "status", "linked"),
-                "foreground": "green",
-            }
+            link_label = ttk.Label(
+                campaign_frame,
+                text=_("gui", "inventory", "status", "linked"),
+                takefocus=False,
+                style="Success.Card.TLabel",
+            )
         else:
-            link_kwargs = {
-                "text": _("gui", "inventory", "status", "not_linked"),
-                "foreground": "red",
-            }
-        LinkLabel(
-            campaign_frame,
-            link=campaign.link_url,
-            takefocus=False,
-            padding=0,
-            **link_kwargs,
-        ).grid(column=1, row=3, sticky="w", padx=4)
+            link_label = LinkLabel(
+                campaign_frame,
+                link=campaign.link_url,
+                text=_("gui", "inventory", "status", "not_linked"),
+                takefocus=False,
+                padding=0,
+                style="DangerLink.Card.TLabel",
+            )
+        link_label.grid(column=1, row=3, sticky="w", padx=8)
         # ACL channels
         acl = campaign.allowed_channels
         if acl:
@@ -1478,22 +1613,25 @@ class InventoryOverview:
             campaign_frame,
             text=f"{_('gui', 'inventory', 'allowed_channels')}\n{allowed_text}",
             takefocus=False,
-        ).grid(column=1, row=4, sticky="nw", padx=4)
+            style="Card.TLabel",
+        ).grid(column=1, row=4, sticky="nw", padx=8, pady=(4, 0))
         # Image
         campaign_image = await self._cache.get(campaign.image_url, size=(108, 144))
-        ttk.Label(campaign_frame, image=campaign_image).grid(column=0, row=1, rowspan=4)
+        ttk.Label(
+            campaign_frame, image=campaign_image, style="Card.TLabel"
+        ).grid(column=0, row=1, rowspan=4, sticky="n")
         # Drops separator
-        ttk.Separator(
+        Separator(
             campaign_frame, orient="vertical", takefocus=False
-        ).grid(column=2, row=0, rowspan=5, sticky="ns")
+        ).grid(column=2, row=0, rowspan=5, sticky="ns", padx=(4, 8))
         # Drops display
-        drops_row = ttk.Frame(campaign_frame)
-        drops_row.grid(column=3, row=0, rowspan=5, sticky="nsew", padx=4)
+        drops_row = ttk.Frame(campaign_frame, style="CardBody.TFrame")
+        drops_row.grid(column=3, row=0, rowspan=5, sticky="nsew")
         drops_row.rowconfigure(0, weight=1)
         for i, drop in enumerate(campaign.drops):
-            drop_frame = ttk.Frame(drops_row, relief="ridge", borderwidth=1, padding=5)
-            drop_frame.grid(column=i, row=0, padx=4)
-            benefits_frame = ttk.Frame(drop_frame)
+            drop_frame = ttk.Frame(drops_row, style="Tile.TFrame", padding=8)
+            drop_frame.grid(column=i, row=0, padx=4, sticky="ns")
+            benefits_frame = ttk.Frame(drop_frame, style="TileBody.TFrame")
             benefits_frame.grid(column=0, row=0)
             benefit_images: list[PhotoImage] = await asyncio.gather(
                 *(self._cache.get(benefit.image_url, (80, 80)) for benefit in drop.benefits)
@@ -1504,10 +1642,11 @@ class InventoryOverview:
                     text=benefit.name,
                     image=image,
                     compound="bottom",
+                    style="Tile.TLabel",
                 ).grid(column=i, row=0, padx=5)
             self._drops[drop.id] = label = ttk.Label(drop_frame, justify=tk.CENTER)
             self.update_progress(drop, label)
-            label.grid(column=0, row=1)
+            label.grid(column=0, row=1, pady=(6, 0))
         if self._manager.tabs.current_tab() == 1:
             self._update_visibility(campaign)
             self._canvas_update()
@@ -1520,12 +1659,12 @@ class InventoryOverview:
 
     def update_progress(self, drop: TimedDrop, label: ttk.Label) -> None:
         progress_text: str
-        progress_color: str = ''
+        progress_style: str = "Tile.TLabel"
         if drop.is_claimed:
-            progress_color = "green"
+            progress_style = "Success.Tile.TLabel"
             progress_text = _("gui", "inventory", "status", "claimed")
         elif drop.can_claim:
-            progress_color = "goldenrod"
+            progress_style = "Warning.Tile.TLabel"
             progress_text = _("gui", "inventory", "status", "ready_to_claim")
         elif drop.current_minutes or drop.can_earn():
             progress_text = _("gui", "inventory", "percent_progress").format(
@@ -1555,7 +1694,7 @@ class InventoryOverview:
                 progress_text += '\n' + _("gui", "inventory", "ends").format(
                     time=drop.ends_at.astimezone().replace(microsecond=0, tzinfo=None)
                 )
-        label.config(text=progress_text, foreground=progress_color)
+        label.config(text=progress_text, style=progress_style)
 
     def update_drop(self, drop: TimedDrop) -> None:
         label = self._drops.get(drop.id)
@@ -1635,9 +1774,9 @@ class SettingsPanel:
 
         # General section
         general_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "general", "name")
+            center_frame, padding=SECTION_PADDING, text=_("gui", "settings", "general", "name")
         )
-        general_frame.grid(column=0, row=0, sticky="nsew")
+        general_frame.grid(column=0, row=0, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP)
         # use another frame to center the options within the section
         # NOTE: this can be adjusted or removed later on if more options were to be added
         general_frame.rowconfigure(0, weight=1)
@@ -1647,7 +1786,7 @@ class SettingsPanel:
 
         # language frame
         language_frame = ttk.Frame(general_center)
-        language_frame.grid(column=0, row=0)
+        language_frame.grid(column=0, row=0, pady=(0, 6))
         ttk.Label(language_frame, text="Language 🌐 (requires restart): ").grid(column=0, row=0)
         SelectCombobox(
             language_frame,
@@ -1703,9 +1842,12 @@ class SettingsPanel:
             values=list(self.PRIORITY_MODES.values()),
         ).grid(column=1, row=irow, sticky="w")
 
+        for child in checkboxes_frame.winfo_children():
+            if isinstance(child, tk.Widget):
+                child.grid_configure(pady=2)
         # proxy frame
         proxy_frame = ttk.Frame(general_center)
-        proxy_frame.grid(column=0, row=2)
+        proxy_frame.grid(column=0, row=2, pady=(6, 0))
         ttk.Label(proxy_frame, text=_("gui", "settings", "general", "proxy")).grid(column=0, row=0)
         self._proxy = PlaceholderEntry(
             proxy_frame,
@@ -1716,13 +1858,13 @@ class SettingsPanel:
             placeholder="http://username:password@address:port",
         )
         self._proxy.config(validatecommand=partial(proxy_validate, self._proxy, self._settings))
-        self._proxy.grid(column=0, row=1)
+        self._proxy.grid(column=0, row=1, pady=(2, 0))
 
         # Advanced section
         advanced_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "advanced", "name")
+            center_frame, padding=SECTION_PADDING, text=_("gui", "settings", "advanced", "name")
         )
-        advanced_frame.grid(column=0, row=1, sticky="nsew")
+        advanced_frame.grid(column=0, row=1, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP)
         advanced_frame.columnconfigure(0, weight=1)
         advanced_frame.rowconfigure(0, weight=1)
         advanced_center = ttk.Frame(advanced_frame)
@@ -1730,13 +1872,15 @@ class SettingsPanel:
 
         # Warning message
         ttk.Label(
-            advanced_center, text=_("gui", "settings", "advanced", "warning"), foreground="red"
+            advanced_center,
+            text=_("gui", "settings", "advanced", "warning"),
+            style="Danger.TLabel",
         ).grid(column=0, row=(irow := 0), columnspan=2)
         ttk.Label(
             advanced_center,
             text=_("gui", "settings", "advanced", "warning_text"),
-            foreground="goldenrod",
-        ).grid(column=0, row=(irow := irow + 1), columnspan=2)
+            style="Warning.TLabel",
+        ).grid(column=0, row=(irow := irow + 1), columnspan=2, pady=(0, 6))
         # Toggles for badges and emotes, and available drops check
         ttk.Label(
             advanced_center, text=_("gui", "settings", "advanced", "enable_badges_emotes")
@@ -1765,9 +1909,11 @@ class SettingsPanel:
 
         # Priority section
         priority_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "priority")
+            center_frame, padding=SECTION_PADDING, text=_("gui", "settings", "priority")
         )
-        priority_frame.grid(column=1, row=0, rowspan=2, sticky="nsew")
+        priority_frame.grid(
+            column=1, row=0, rowspan=2, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         self._priority_entry = PlaceholderCombobox(
             priority_frame, placeholder=_("gui", "settings", "game_name"), width=30
         )
@@ -1827,9 +1973,11 @@ class SettingsPanel:
 
         # Exclude section
         exclude_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "exclude")
+            center_frame, padding=SECTION_PADDING, text=_("gui", "settings", "exclude")
         )
-        exclude_frame.grid(column=2, row=0, rowspan=2, sticky="nsew")
+        exclude_frame.grid(
+            column=2, row=0, rowspan=2, sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         self._exclude_entry = PlaceholderCombobox(
             exclude_frame, placeholder=_("gui", "settings", "game_name"), width=26
         )
@@ -1856,12 +2004,15 @@ class SettingsPanel:
 
         # Reload button
         reload_frame = ttk.Frame(center_frame)
-        reload_frame.grid(column=0, row=2, columnspan=3, pady=4)
-        ttk.Label(reload_frame, text=_("gui", "settings", "reload_text")).grid(column=0, row=0)
+        reload_frame.grid(column=0, row=2, columnspan=3, pady=8)
+        ttk.Label(
+            reload_frame, text=_("gui", "settings", "reload_text"), style="Muted.TLabel"
+        ).grid(column=0, row=0, padx=(0, 8))
         ttk.Button(
             reload_frame,
             text=_("gui", "settings", "reload"),
             command=self._manager._twitch.state_change(State.INVENTORY_FETCH),
+            style="Accent.TButton",
         ).grid(column=1, row=0)
 
     def clear_selection(self) -> None:
@@ -2123,8 +2274,10 @@ class HelpTab:
         bottom_frame.grid(column=0, row=1, sticky="nsew")
         irow = 0
         # About
-        about = ttk.LabelFrame(center_frame, padding=(4, 0, 4, 4), text="About")
-        about.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
+        about = ttk.LabelFrame(center_frame, padding=SECTION_PADDING, text="About")
+        about.grid(
+            column=0, row=(irow := irow + 1), sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         about.columnconfigure(2, weight=1)
         # About - created by
         ttk.Label(
@@ -2141,9 +2294,9 @@ class HelpTab:
             text="https://github.com/DevilXD/TwitchDropsMiner",
         ).grid(column=1, row=1, sticky="nsew")
         # About - donate
-        ttk.Separator(
+        Separator(
             about, orient="horizontal"
-        ).grid(column=0, row=2, columnspan=3, sticky="nsew")
+        ).grid(column=0, row=2, columnspan=3, sticky="nsew", pady=4)
         ttk.Label(about, text="Donate: ", anchor="e").grid(column=0, row=3, sticky="nsew")
         LinkLabel(
             about,
@@ -2156,9 +2309,11 @@ class HelpTab:
         ).grid(column=1, row=3, sticky="nsew")
         # Useful links
         links = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "help", "links", "name")
+            center_frame, padding=SECTION_PADDING, text=_("gui", "help", "links", "name")
         )
-        links.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
+        links.grid(
+            column=0, row=(irow := irow + 1), sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         LinkLabel(
             links,
             link="https://www.twitch.tv/drops/inventory",
@@ -2171,16 +2326,20 @@ class HelpTab:
         ).grid(column=0, row=1, sticky="nsew")
         # How It Works
         howitworks = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "help", "how_it_works")
+            center_frame, padding=SECTION_PADDING, text=_("gui", "help", "how_it_works")
         )
-        howitworks.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
+        howitworks.grid(
+            column=0, row=(irow := irow + 1), sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         ttk.Label(
             howitworks, text=_("gui", "help", "how_it_works_text"), wraplength=self.WIDTH
         ).grid(sticky="nsew")
         getstarted = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "help", "getting_started")
+            center_frame, padding=SECTION_PADDING, text=_("gui", "help", "getting_started")
         )
-        getstarted.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
+        getstarted.grid(
+            column=0, row=(irow := irow + 1), sticky="nsew", padx=SECTION_GAP, pady=SECTION_GAP
+        )
         ttk.Label(
             getstarted, text=_("gui", "help", "getting_started_text"), wraplength=self.WIDTH
         ).grid(sticky="nsew")
@@ -2190,8 +2349,8 @@ class HelpTab:
         bottom_frame.columnconfigure(0, weight=1)  # center within the column
         invalidate_frame.grid(column=0, row=0, sticky="nse")
         ttk.Label(
-            invalidate_frame, text=_("gui", "help", "invalidate", "text")
-        ).grid(column=0, row=0)
+            invalidate_frame, text=_("gui", "help", "invalidate", "text"), style="Muted.TLabel"
+        ).grid(column=0, row=0, padx=(0, 8))
         self._invalidate_button: ttk.Button = ttk.Button(
             invalidate_frame,
             text=_("gui", "help", "invalidate", "button"),
@@ -2243,39 +2402,56 @@ class GUIManager:
 
         # style adjustements
         self._style = style = ttk.Style(root)
-        # theme
-        theme = ''
-        # theme = style.theme_names()[6]
-        # style.theme_use(theme)
+        # theme - 'clam' is the only built-in theme that can be fully recolored,
+        # which is needed for a consistent look in both the light and the dark mode.
+        # macOS keeps its native theme.
+        if sys.platform != "darwin":
+            style.theme_use("clam")
+            # remove the dotted focus line from the notebook tabs and buttons,
+            # focused buttons get an accent colored border instead
+            for layout_name in ("TNotebook.Tab", "TButton"):
+                style.layout(
+                    layout_name, self._strip_layout(style.layout(layout_name), ("focus",))
+                )
+            # checkbuttons only show the indicator, their text is provided by separate labels
+            style.layout(
+                "TCheckbutton",
+                self._strip_layout(style.layout("TCheckbutton"), ("focus", "label")),
+            )
+            # slim scrollbars, without the arrow buttons
+            for orient, sticky in (("Vertical", "ns"), ("Horizontal", "ew")):
+                scrollbar_layout: Any = [
+                    (f"{orient}.Scrollbar.trough", {"sticky": sticky, "children": [
+                        (f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"}),
+                    ]}),
+                ]
+                style.layout(f"{orient}.TScrollbar", scrollbar_layout)
         # fix treeview's background color from tags not working (also see '_fixed_map')
         style.map(
             "Treeview",
             foreground=self._fixed_map("foreground"),
             background=self._fixed_map("background"),
         )
-        # add padding to the tab names
-        style.configure("TNotebook.Tab", padding=[8, 4])
-        # Skip these for classic theme or macOS
-        if theme != "classic" and sys.platform != "darwin":
-            # remove Notebook.focus from the Notebook.Tab layout tree to avoid an ugly dotted line
-            # on tab selection. We fold the Notebook.focus children into Notebook.padding children.
-            original = style.layout("TNotebook.Tab")
-            sublayout = original[0][1]["children"][0][1]
-            sublayout["children"] = sublayout["children"][0][1]["children"]
-            style.layout("TNotebook.Tab", original)
-            # remove Checkbutton.focus dotted line from checkbuttons
-            style.configure("TCheckbutton", padding=0)
-            original = style.layout("TCheckbutton")
-            sublayout = original[0][1]["children"]
-            sublayout[1] = sublayout[1][1]["children"][0]
-            del original[0][1]["children"][1]
-            style.layout("TCheckbutton", original)
-        # label style - green, yellow and red text
-        style.configure("green.TLabel", foreground="green")
-        style.configure("yellow.TLabel", foreground="goldenrod")
-        style.configure("red.TLabel", foreground="red")
-        # fonts storage
-        self._fonts: dict[str, Font] = {}
+        # fonts storage - the styles refer to these
+        default_font = nametofont("TkDefaultFont")
+        default_size = default_font.cget("size")  # negative sizes are in pixels
+        self._fonts: dict[str, Font] = {
+            "default": default_font,
+            "bold": self._derive_font(default_font, weight="bold"),
+            "title": self._derive_font(
+                default_font,
+                weight="bold",
+                size=default_size - 2 if default_size < 0 else default_size + 2,
+            ),
+            # button style with a larger font
+            "large": self._derive_font(default_font, size=10),
+            # button style for sorting arrows
+            "arrow": self._derive_font(default_font, size=16),
+            # label style that mimics links
+            "underlined": self._derive_font(default_font, underline=True),
+            # label style with a monospace font
+            "monospaced": self._derive_font(default_font, family="Courier New", size=10),
+        }
         # end of style changes
 
         root_frame = ttk.Frame(root, padding=8)
@@ -2287,7 +2463,7 @@ class GUIManager:
         # Tray icon - place after notebook so it draws on top of the tabs space
         self.tray = TrayIcon(self, root_frame)
         # Main tab
-        main_frame = ttk.Frame(root_frame, padding=8)
+        main_frame = ttk.Frame(root_frame, padding=6)
         self.tabs.add_tab(main_frame, name=_("gui", "tabs", "main"))
         self.status = StatusBar(self, main_frame)
         self.websockets = WebsocketStatus(self, main_frame)
@@ -2296,15 +2472,15 @@ class GUIManager:
         self.output = ConsoleOutput(self, main_frame)
         self.channels = ChannelList(self, main_frame)
         # Inventory tab
-        inv_frame = ttk.Frame(root_frame, padding=8)
+        inv_frame = ttk.Frame(root_frame, padding=10)
         self.inv = InventoryOverview(self, inv_frame)
         self.tabs.add_tab(inv_frame, name=_("gui", "tabs", "inventory"))
         # Settings tab
-        settings_frame = ttk.Frame(root_frame, padding=8)
+        settings_frame = ttk.Frame(root_frame, padding=10)
         self.settings = SettingsPanel(self, settings_frame)
         self.tabs.add_tab(settings_frame, name=_("gui", "tabs", "settings"))
         # Help tab
-        help_frame = ttk.Frame(root_frame, padding=8)
+        help_frame = ttk.Frame(root_frame, padding=10)
         self.help = HelpTab(self, help_frame)
         self.tabs.add_tab(help_frame, name=_("gui", "tabs", "help"))
         # register logging handler
@@ -2338,11 +2514,7 @@ class GUIManager:
             # use old-style window closing protocol for non-windows platforms
             root.protocol("WM_DELETE_WINDOW", self.close)
             root.protocol("WM_DESTROY_WINDOW", self.close)
-        # Save current theme and apply palette after widgets are created
-        try:
-            self._orig_theme_name = self._style.theme_use()
-        except Exception:
-            self._orig_theme_name = ''
+        # apply the palette after all widgets are created
         self.apply_theme(self._twitch.settings.dark_mode)
         # stay hidden in tray if needed, otherwise show the window when everything's ready
         if self._twitch.settings.tray and sys.platform != "darwin":
@@ -2350,6 +2522,31 @@ class GUIManager:
             self._root.after_idle(self.tray.minimize)
         else:
             self._root.after_idle(self._root.deiconify)
+
+    @staticmethod
+    def _derive_font(base: Font, **options: Any) -> Font:
+        font = base.copy()
+        font.config(**options)
+        return font
+
+    @classmethod
+    def _strip_layout(cls, layout: list[Any], element_types: tuple[str, ...]) -> list[Any]:
+        """
+        Returns a copy of the style layout, without the elements of the given types
+        (i.e. 'focus' for 'Button.focus'). Children of removed elements take their place.
+        """
+        stripped: list[Any] = []
+        for element, options in layout:
+            children = options.get("children")
+            if children:
+                children = cls._strip_layout(children, element_types)
+            if element.rpartition('.')[2] in element_types:
+                stripped.extend(children or [])
+                continue
+            if children is not None:
+                options = {**options, "children": children}
+            stripped.append((element, options))
+        return stripped
 
     # https://stackoverflow.com/questions/56329342/tkinter-treeview-background-tag-not-working
     def _fixed_map(self, option):
@@ -2504,7 +2701,7 @@ class GUIManager:
         Only works on Windows with DWM enabled.
 
         Args:
-            color: ARGB color value (e.g., 0x001E1E1E for dark gray).
+            color: COLORREF value (0x00BBGGRR), or 0xFFFFFFFF for the system default.
         """
         if sys.platform != "win32":
             return
@@ -2520,42 +2717,36 @@ class GUIManager:
             ctypes.sizeof(ctypes.c_int),
         )
 
+    @staticmethod
+    def _colorref(hex_color: str) -> int:
+        # "#RRGGBB" -> 0x00BBGGRR
+        red, green, blue = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+        return (blue << 16) | (green << 8) | red
+
+    def _theme_combobox_popdowns(self, widget: tk.Misc, palette: Palette) -> None:
+        # Combobox dropdown lists pick up the option database colors only when they're created,
+        # so the already existing ones have to be recolored explicitly.
+        for child in widget.winfo_children():
+            if isinstance(child, ttk.Combobox):
+                try:
+                    popdown = child.tk.call("ttk::combobox::PopdownWindow", child)
+                    child.tk.call(
+                        f"{popdown}.f.l",
+                        "configure",
+                        "-background", palette.field,
+                        "-foreground", palette.foreground,
+                        "-selectbackground", palette.selection,
+                        "-selectforeground", palette.selection_foreground,
+                    )
+                except tk.TclError:
+                    pass
+            self._theme_combobox_popdowns(child, palette)
+
     def apply_theme(self, dark: bool) -> None:
         """
-        Apply dark/light palette to ttk styles and Tk widgets in a minimal, non-invasive way.
+        Apply the dark or light palette to the ttk styles and the plain Tk widgets.
         """
-        # Palette
-        if dark:
-            # Switch to a configurable ttk theme for better color control
-            if sys.platform != "darwin" and self._style.theme_use() != "clam":
-                self._style.theme_use("clam")
-            bg = "#1e1e1e"
-            fg = "#e6e6e6"
-            sel_bg = "#094771"
-            sel_fg = "#ffffff"
-            link = "#4ea3ff"
-            surface = "#252525"
-            header = "#2a2a2a"
-            fieldbg = "#2b2b2b"
-            border = "#3c3c3c"
-            muted = "#b3b3b3"
-            accent = "#0d99ff"
-        else:
-            # Restore original theme if we changed it
-            if getattr(self, "_orig_theme_name", '') and self._style.theme_use() == "clam":
-                self._style.theme_use(self._orig_theme_name)
-            # Use platform defaults but ensure toggling back is readable
-            bg = "#f0f0f0"
-            fg = "#000000"
-            sel_bg = "#cce5ff"
-            sel_fg = "#000000"
-            link = "blue"
-            surface = "#ffffff"
-            header = "#eeeeee"
-            fieldbg = "#ffffff"
-            border = "#cccccc"
-            muted = "#404040"
-            accent = "#0a84ff"
+        p: Palette = DARK_PALETTE if dark else LIGHT_PALETTE
 
         # Setting theme for macOS
         if sys.platform == "darwin":
@@ -2567,162 +2758,287 @@ class GUIManager:
             app.setAppearance_(appearance)
 
         s = self._style
-        # Fonts
-        default_font = nametofont("TkDefaultFont")
-        self._fonts["default"] = default_font
-        # Font - button style with a larger font
-        self._fonts["large"] = default_font.copy()
-        self._fonts["large"].config(size=10)
-        s.configure("Large.TButton", font=self._fonts["large"])
-        # Font - button style for sorting arrows
-        self._fonts["arrow"] = default_font.copy()
-        self._fonts["arrow"].config(size=16)
-        s.configure("Arrow.TButton", font=self._fonts["arrow"])
-        s.configure("Arrow.TButton", padding=-4)  # reduce padding on arrow buttons
-        # Font - label style that mimics links
-        self._fonts["underlined"] = default_font.copy()
-        self._fonts["underlined"].config(underline=True)
-        s.configure("Link.TLabel", font=self._fonts["underlined"], foreground=link)
-        # Font - label style with a monospace font
-        self._fonts["monospaced"] = default_font.copy()
-        self._fonts["monospaced"].config(family="Courier New", size=10)
-        s.configure("MS.TLabel", font=self._fonts["monospaced"])
+        fonts = self._fonts
 
-        # Base containers and labels
-        s.configure("TFrame", background=bg, foreground=fg)
-        s.configure("TLabel", background=bg, foreground=fg)
-        s.configure("TLabelframe", background=bg, foreground=fg)
-        s.configure("TLabelframe.Label", background=bg, foreground=fg)
-        # Buttons and checks
-        s.configure("TButton", background=surface, foreground=fg, bordercolor=border)
+        def flat(color: str) -> dict[str, str]:
+            # 'clam' draws 3D-like edges with these, setting both to one color makes it flat
+            return {"lightcolor": color, "darkcolor": color}
+
+        # Defaults for every widget
+        s.configure(
+            '.',
+            background=p.background,
+            foreground=p.foreground,
+            bordercolor=p.border,
+            troughcolor=p.background,
+            fieldbackground=p.field,
+            selectbackground=p.selection,
+            selectforeground=p.selection_foreground,
+            insertcolor=p.foreground,
+            focuscolor=p.accent,
+            **flat(p.background),
+        )
+        s.map('.', foreground=[("disabled", p.muted)])
+
+        # Frames: sections, inventory campaign cards, and drop tiles inside of them
+        s.configure("TFrame", background=p.background)
+        bordered: dict[str, Any] = {"bordercolor": p.border, "relief": "solid", "borderwidth": 1}
+        s.configure("TLabelframe", background=p.background, **bordered, **flat(p.background))
+        s.configure(
+            "TLabelframe.Label",
+            background=p.background,
+            foreground=p.foreground,
+            font=fonts["bold"],
+        )
+        s.configure("Card.TFrame", background=p.surface, **bordered, **flat(p.surface))
+        s.configure("CardBody.TFrame", background=p.surface)
+        s.configure("Tile.TFrame", background=p.field, **bordered, **flat(p.field))
+        s.configure("TileBody.TFrame", background=p.field)
+        s.configure("Line.TFrame", background=p.border)
+
+        # Labels - every text variant exists for each of the backgrounds it's shown on
+        label_variants: dict[str, dict[str, Any]] = {
+            '': {},
+            "Muted.": {"foreground": p.muted},
+            "Bold.": {"font": fonts["bold"]},
+            "Title.": {"font": fonts["title"]},
+            "MS.": {"font": fonts["monospaced"]},
+            "Link.": {"foreground": p.link, "font": fonts["underlined"]},
+            "DangerLink.": {"foreground": p.danger, "font": fonts["underlined"]},
+            "Success.": {"foreground": p.success},
+            "Warning.": {"foreground": p.warning},
+            "Danger.": {"foreground": p.danger},
+        }
+        for container, label_bg in (('', p.background), ("Card.", p.surface), ("Tile.", p.field)):
+            for variant, options in label_variants.items():
+                s.configure(
+                    f"{variant}{container}TLabel",
+                    **{"background": label_bg, "foreground": p.foreground, **options},
+                )
+
+        # Buttons
+        s.configure(
+            "TButton",
+            background=p.surface,
+            foreground=p.foreground,
+            bordercolor=p.border,
+            padding=(10, 4),
+            anchor="center",
+            **flat(p.surface),
+        )
+        button_bg = [("disabled", p.background), ("pressed", p.selection), ("active", p.highlight)]
         s.map(
             "TButton",
-            background=[("active", header), ("pressed", border)],
-            foreground=[("disabled", muted)],
+            background=button_bg,
+            lightcolor=button_bg,
+            darkcolor=button_bg,
+            bordercolor=[("disabled", p.border), ("focus", p.accent), ("active", p.accent)],
+            foreground=[("disabled", p.muted)],
         )
+        s.configure("Large.TButton", font=fonts["large"], padding=(2, 2))
+        s.configure("Arrow.TButton", font=fonts["arrow"], padding=-4)
+        # Accent buttons, for the primary action of a section
         s.configure(
-            "TCheckbutton",
-            background=bg,
-            foreground=fg,
-            focuscolor=bg,
-            bordercolor=border,
+            "Accent.TButton",
+            background=p.accent,
+            foreground=p.accent_foreground,
+            bordercolor=p.accent,
+            **flat(p.accent),
         )
+        accent_bg = [
+            ("disabled", p.surface), ("pressed", p.accent_active), ("active", p.accent_active)
+        ]
         s.map(
-            "TCheckbutton",
-            # Remove hover visuals by mapping active/pressed to the base background
-            background=[
-                ("active", bg),
-                ("pressed", bg),
+            "Accent.TButton",
+            background=accent_bg,
+            lightcolor=accent_bg,
+            darkcolor=accent_bg,
+            bordercolor=[
+                ("disabled", p.border),
+                ("focus", p.accent_active),
+                ("pressed", p.accent_active),
+                ("active", p.accent_active),
             ],
-            foreground=[("disabled", muted)],
-            indicatorcolor=[
-                ("selected", accent if dark else fg),
-                ("!selected", border),
-            ],
-        )
-        # Notebook
-        s.configure("TNotebook", background=bg, bordercolor=border)
-        s.configure("TNotebook.Tab", background=surface, foreground=fg, bordercolor=border)
-        s.map(
-            "TNotebook.Tab",
-            background=[("selected", header), ("active", header)],
-            foreground=[("disabled", muted)],
-        )
-        # Entries/Combos
-        s.configure(
-            "TEntry", fieldbackground=fieldbg, background=fieldbg, foreground=fg, insertcolor=fg
-        )
-        s.configure(
-            "TCombobox", fieldbackground=fieldbg, background=fieldbg, foreground=fg, arrowcolor=fg
-        )
-        # Ensure readability for readonly comboboxes (Language, Priority mode)
-        s.map(
-            "TCombobox",
-            foreground=[("readonly", fg), ("disabled", muted)],
-            fieldbackground=[("readonly", fieldbg)],
-            background=[("readonly", fieldbg)],
-            arrowcolor=[("readonly", fg)],
-        )
-        s.map("TEntry", foreground=[("disabled", muted)])
-        # Treeview
-        s.configure(
-            "Treeview",
-            background=surface,
-            fieldbackground=surface,
-            foreground=fg,
-            bordercolor=border,
-        )
-        s.map(
-            "Treeview",
-            background=[("selected", sel_bg)],
-            foreground=[("selected", sel_fg)],
-        )
-        s.configure("Treeview.Heading", background=header, foreground=fg, bordercolor=border)
-        # Progressbar
-        s.configure("TProgressbar", background=accent, troughcolor=surface)
-        # Scrollbars
-        s.configure(
-            "Vertical.TScrollbar",
-            background=surface,
-            troughcolor=bg,
-            arrowcolor=fg,
-            bordercolor=border,
-        )
-        s.configure(
-            "Horizontal.TScrollbar",
-            background=surface,
-            troughcolor=bg,
-            arrowcolor=fg,
-            bordercolor=border,
+            foreground=[("disabled", p.muted)],
         )
 
+        # Checkbuttons
+        s.configure(
+            "TCheckbutton",
+            background=p.background,
+            foreground=p.foreground,
+            padding=1,
+            indicatorsize=12,
+            indicatorbackground=p.field,
+            indicatorforeground=p.accent_foreground,
+            upperbordercolor=p.border,
+            lowerbordercolor=p.border,
+        )
+        indicator_border = [("disabled", p.border), ("selected", p.accent), ("active", p.accent)]
+        s.map(
+            "TCheckbutton",
+            background=[("active", p.background), ("pressed", p.background)],
+            indicatorbackground=[
+                ("disabled", p.background), ("selected", p.accent), ("active", p.highlight)
+            ],
+            upperbordercolor=indicator_border,
+            lowerbordercolor=indicator_border,
+        )
+
+        # Notebook - the selected tab uses the accent color for its text and top edge
+        s.configure(
+            "TNotebook", background=p.background, bordercolor=p.border, **flat(p.background)
+        )
+        s.configure(
+            "TNotebook.Tab",
+            background=p.background,
+            foreground=p.muted,
+            bordercolor=p.border,
+            padding=(14, 4),
+            **flat(p.background),
+        )
+        s.map(
+            "TNotebook.Tab",
+            background=[("active", p.highlight)],
+            darkcolor=[("active", p.highlight)],
+            lightcolor=[("selected", p.accent), ("active", p.highlight)],
+            foreground=[("selected", p.link), ("active", p.foreground)],
+        )
+
+        # Entries and comboboxes
+        s.configure(
+            "TEntry",
+            fieldbackground=p.field,
+            foreground=p.foreground,
+            bordercolor=p.border,
+            lightcolor=p.field,
+            insertcolor=p.foreground,
+            padding=4,
+        )
+        s.map(
+            "TEntry",
+            bordercolor=[("focus", p.accent)],
+            lightcolor=[("focus", p.field)],
+            fieldbackground=[("disabled", p.background)],
+            foreground=[("disabled", p.muted)],
+        )
+        s.configure(
+            "TCombobox",
+            fieldbackground=p.field,
+            background=p.field,
+            foreground=p.foreground,
+            bordercolor=p.border,
+            arrowcolor=p.muted,
+            insertcolor=p.foreground,
+            padding=4,
+            **flat(p.field),
+        )
+        combobox_bg = [("pressed", p.highlight), ("active", p.highlight)]
+        s.map(
+            "TCombobox",
+            fieldbackground=[("readonly", p.field), ("disabled", p.background)],
+            background=combobox_bg,
+            lightcolor=[("focus", p.field)],
+            darkcolor=combobox_bg,
+            foreground=[("disabled", p.muted), ("readonly", p.foreground)],
+            bordercolor=[("focus", p.accent), ("active", p.accent)],
+            arrowcolor=[("disabled", p.border), ("active", p.foreground)],
+        )
+
+        # Treeview (channel list)
+        s.configure(
+            "Treeview",
+            background=p.field,
+            fieldbackground=p.field,
+            foreground=p.foreground,
+            bordercolor=p.border,
+            rowheight=fonts["default"].metrics("linespace") + 8,
+            **flat(p.field),
+        )
+        s.map(
+            "Treeview",
+            background=[("selected", p.selection)],
+            foreground=[("selected", p.selection_foreground)],
+        )
+        s.configure(
+            "Treeview.Heading",
+            background=p.surface,
+            foreground=p.muted,
+            bordercolor=p.border,
+            relief="flat",
+            padding=(4, 4),
+            **flat(p.surface),
+        )
+        heading_bg = [("active", p.highlight)]
+        s.map(
+            "Treeview.Heading", background=heading_bg, lightcolor=heading_bg, darkcolor=heading_bg
+        )
+
+        # Progressbars
+        s.configure(
+            "Horizontal.TProgressbar",
+            background=p.accent,
+            troughcolor=p.highlight,
+            bordercolor=p.highlight,
+            **flat(p.accent),
+        )
+
+        # Scrollbars
+        thumb_bg = [("pressed", p.muted), ("active", p.muted)]
+        for orient in ("Vertical", "Horizontal"):
+            s.configure(
+                f"{orient}.TScrollbar",
+                background=p.border,
+                troughcolor=p.background,
+                bordercolor=p.background,
+                arrowcolor=p.muted,
+                arrowsize=10,
+                gripcount=0,
+                **flat(p.border),
+            )
+            s.map(
+                f"{orient}.TScrollbar",
+                background=thumb_bg,
+                lightcolor=thumb_bg,
+                darkcolor=thumb_bg,
+            )
+
         # Pure Tk widgets
-        # Console text
-        self.output.configure_theme(bg=surface, fg=fg, sel_bg=sel_bg, sel_fg=sel_fg)
-        # Listboxes
-        self.settings._priority_list.configure_theme(
-            bg=surface, fg=fg, sel_bg=sel_bg, sel_fg=sel_fg
-        )
-        self.settings._exclude_list.configure_theme(
-            bg=surface, fg=fg, sel_bg=sel_bg, sel_fg=sel_fg
-        )
+        self._root.configure(background=p.background)
+        # Console text and listboxes
+        tk_colors = {
+            "bg": p.field,
+            "fg": p.foreground,
+            "sel_bg": p.selection,
+            "sel_fg": p.selection_foreground,
+            "border": p.border,
+        }
+        self.output.configure_theme(**tk_colors)
+        self.settings._priority_list.configure_theme(**tk_colors)
+        self.settings._exclude_list.configure_theme(**tk_colors)
         # Inventory canvas
-        self.inv.configure_theme(bg=bg)
+        self.inv.configure_theme(bg=p.background)
         # Channel list - watched channel highlight
-        self.channels.configure_theme(bg=border if dark else "gray70", fg=fg)
+        self.channels.configure_theme(bg=p.highlight, fg=p.foreground)
 
         # Tk option database for selection/popup list readability (affects Tk-backed widgets)
         # Global selection colors and listbox defaults (covers Combobox dropdown)
-        self._root.option_add("*selectBackground", sel_bg)
-        self._root.option_add("*selectForeground", sel_fg)
+        self._root.option_add("*selectBackground", p.selection)
+        self._root.option_add("*selectForeground", p.selection_foreground)
         # Combobox dropdown list (Tk Listbox)
-        for key in (
-            "*TCombobox*Listbox.background",
-            "*TCombobox*Listbox.Background",
-            "*Listbox.background",
+        for key, value in (
+            ("background", p.field),
+            ("foreground", p.foreground),
+            ("selectBackground", p.selection),
+            ("selectForeground", p.selection_foreground),
         ):
-            self._root.option_add(key, surface)
-        for key in (
-            "*TCombobox*Listbox.foreground",
-            "*TCombobox*Listbox.Foreground",
-            "*Listbox.foreground",
-        ):
-            self._root.option_add(key, fg)
-        for key in (
-            "*TCombobox*Listbox.selectBackground",
-            "*Listbox.selectBackground",
-        ):
-            self._root.option_add(key, sel_bg)
-        for key in (
-            "*TCombobox*Listbox.selectForeground",
-            "*Listbox.selectForeground",
-        ):
-            self._root.option_add(key, sel_fg)
+            self._root.option_add(f"*TCombobox*Listbox.{key}", value)
+            self._root.option_add(f"*Listbox.{key}", value)
+        self._theme_combobox_popdowns(self._root, p)
 
-        # Set Windows title bar color to match dark theme
+        # Set Windows title bar color to match the theme
         if dark:
-            # Use dark gray color 0x001E1E1E (ARGB format, matches bg color #1e1e1e)
-            self._set_title_bar_color(0x001E1E1E)
+            self._set_title_bar_color(self._colorref(p.background))
         else:
             # Reset to system default title bar color
             self._set_title_bar_color(0xFFFFFFFF)
