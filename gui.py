@@ -2389,9 +2389,14 @@ class GUIManager:
         tasks = [asyncio.ensure_future(coro), asyncio.ensure_future(self._close_requested.wait())]
         done: set[asyncio.Task[Any]]
         pending: set[asyncio.Task[Any]]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # NOTE: this also has to happen if we're cancelled while waiting,
+            # because asyncio.wait doesn't cancel the tasks it waits for
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
         if self._close_requested.is_set():
             raise ExitRequest()
         return await next(iter(done))
