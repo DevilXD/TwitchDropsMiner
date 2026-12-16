@@ -1548,8 +1548,14 @@ class InventoryOverview:
 def proxy_validate(entry: PlaceholderEntry, settings: Settings) -> bool:
     raw_url = entry.get().strip()
     entry.replace(raw_url)
-    url = URL(raw_url)
-    valid = url.host is not None and url.port is not None
+    try:
+        url = URL(raw_url)
+    except ValueError:
+        # i.e. an invalid port - this has to return a bool,
+        # otherwise Tk turns the validation off for the rest of the session
+        valid = False
+    else:
+        valid = url.host is not None and url.port is not None
     if not valid:
         entry.clear()
         url = URL()
