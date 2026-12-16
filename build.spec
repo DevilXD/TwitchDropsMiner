@@ -77,12 +77,25 @@ if sys.platform == "linux":
         Path("/usr/lib"),  # Arch and other single-dir distros
     ]
     for libraries_path in candidate_library_paths:
-        if (libraries_path / "libayatana-appindicator3.so.1").exists():
+        found = None
+        # some systems only have the original AppIndicator installed, not the Ayatana fork
+        for gi_name, library_name in (
+            ("AyatanaAppIndicator3", "libayatana-appindicator3.so.1"),
+            ("AppIndicator3", "libappindicator3.so.1"),
+        ):
+            typelib_path = libraries_path / "girepository-1.0" / f"{gi_name}-0.1.typelib"
+            library_path = libraries_path / library_name
+            if typelib_path.exists() and library_path.exists():
+                found = (gi_name, typelib_path, library_path)
+                break
+        if found:
+            gi_name, typelib_path, library_path = found
+            datas.append((typelib_path, "gi_typelibs"))
+            binaries.append((library_path, "."))
+            hiddenimports.append(f"gi.repository.{gi_name}")
             break
-    datas.append(
-        (libraries_path / "girepository-1.0/AyatanaAppIndicator3-0.1.typelib", "gi_typelibs")
-    )
-    binaries.append((libraries_path / "libayatana-appindicator3.so.1", "."))
+    else:
+        print("Warning: no AppIndicator library found; building without tray AppIndicator support")
 
     hiddenimports.extend([
         "gi.repository.Gtk",
