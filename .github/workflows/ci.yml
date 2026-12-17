@@ -191,10 +191,12 @@ jobs:
         with:
           python-version: ${{env.PYTHON_VERSION}}
 
+      # NOTE: Qt itself comes from the PySide6 wheel, but its xcb platform plugin needs these
+      # system libraries. They have to be installed for PyInstaller to find and bundle them.
       - name: Install system dependencies
         run: |
           sudo apt update
-          sudo apt install libgirepository1.0-dev gir1.2-ayatanaappindicator3-0.1 libayatana-appindicator3-1 python3-tk
+          sudo apt install libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0
 
       - name: Install project dependencies
         run: |
@@ -267,11 +269,6 @@ jobs:
       - name: Append git revision to project version
         run: |
           sed -ri "s/^__version__\s*=\s*\"[^\"]+/\0.${{steps.vars.outputs.sha_short}}/" version.py
-
-      - name: Install system dependencies
-        run: |
-          sudo apt update
-          sudo apt install libgirepository1.0-dev gir1.2-ayatanaappindicator3-0.1 libayatana-appindicator3-1
 
       - name: Install appimage-builder
         run: |
