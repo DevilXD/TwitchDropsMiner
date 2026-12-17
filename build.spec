@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import sys
-import platform
 import fnmatch
 from pathlib import Path
 from collections import abc
 from traceback import format_exc
-from typing import Any, TypeAlias, TYPE_CHECKING
+from typing import TypeAlias, TYPE_CHECKING
 
 SELF_PATH = str(Path(".").resolve())
 if SELF_PATH not in sys.path:
@@ -58,57 +57,27 @@ for source_path, dest_path, required in to_add:
     elif required:
         raise FileNotFoundError(str(source_path))
 
-hooksconfig: dict[str, Any] = {}
-binaries: list[tuple[Path, str]] = []
 hiddenimports: list[str] = [
-    "PIL._tkinter_finder",
     "setuptools._distutils.log",
     "setuptools._distutils.dir_util",
     "setuptools._distutils.file_util",
     "setuptools._distutils.archive_util",
 ]
 
-if sys.platform == "linux":
-    # Needed files for better system tray support on Linux via pystray (AppIndicator backend).
-    arch: str = platform.machine()
-    candidate_library_paths: list[Path] = [
-        Path(f"/usr/lib/{arch}-linux-gnu"),  # Debian/Ubuntu multiarch
-        Path("/usr/lib64"),  # Fedora/RHEL
-        Path("/usr/lib"),  # Arch and other single-dir distros
-    ]
-    for libraries_path in candidate_library_paths:
-        if (libraries_path / "libayatana-appindicator3.so.1").exists():
-            break
-    datas.append(
-        (libraries_path / "girepository-1.0/AyatanaAppIndicator3-0.1.typelib", "gi_typelibs")
-    )
-    binaries.append((libraries_path / "libayatana-appindicator3.so.1", "."))
-
-    hiddenimports.extend([
-        "gi.repository.Gtk",
-        "gi.repository.GObject",
-    ])
-    hooksconfig = {
-        "gi": {
-            "icons": [],
-            "themes": [],
-            "languages": ["en_US"]
-        }
-    }
-
 a = Analysis(
     ["main.py"],
     datas=datas,
-    binaries=binaries,
-    hooksconfig=hooksconfig,
     hiddenimports=hiddenimports,
+    # the GUI uses Qt, Tk isn't needed
+    excludes=["tkinter", "_tkinter", "PIL.ImageTk", "PIL._imagingtk"],
 )
 
-# Exclude unneeded Linux libraries (supports globbing)
+# Exclude unneeded libraries (supports globbing)
+# NOTE: Don't exclude the ICU libraries (libicu*), Qt depends on them
 excluded_binaries = [
-    "libicudata.so.*",
-    "libicuuc.so.*",
-    "librsvg-*.so.*"
+    "librsvg-*.so.*",
+    # Qt's software OpenGL fallback for Windows, the GUI doesn't use OpenGL
+    "*opengl32sw.dll",
 ]
 a.binaries = [
     b for b in a.binaries

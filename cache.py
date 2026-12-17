@@ -11,7 +11,7 @@ from utils import json_load, json_save
 from constants import URLType, CACHE_PATH, CACHE_DB
 
 from PIL import Image as Image_module
-from PIL.ImageTk import PhotoImage
+from PySide6.QtGui import QPixmap
 
 
 if TYPE_CHECKING:
@@ -37,7 +37,6 @@ class ImageCache:
     LIFETIME = timedelta(days=7)
 
     def __init__(self, manager: GUIManager) -> None:
-        self._root = manager._root
         self._twitch = manager._twitch
         cleanup: bool = False
         CACHE_PATH.mkdir(parents=True, exist_ok=True)
@@ -49,7 +48,7 @@ class ImageCache:
             cleanup = True
             self._hashes = default_database.copy()
         self._images: dict[ImageHash, Image] = {}
-        self._photos: dict[tuple[ImageHash, ImageSize], PhotoImage] = {}
+        self._pixmaps: dict[tuple[ImageHash, ImageSize], QPixmap] = {}
         self._lock = asyncio.Lock()
         self._altered: bool = False
         # cleanup the URLs
@@ -84,6 +83,16 @@ class ImageCache:
     def _new_expires(self) -> datetime:
         return datetime.now(timezone.utc) + self.LIFETIME
 
+    def _to_pixmap(self, image: Image) -> QPixmap:
+        if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+            # modes like CMYK can't be saved as PNG
+            image = image.convert("RGBA")
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        pixmap = QPixmap()
+        pixmap.loadFromData(buffer.getvalue(), "PNG")
+        return pixmap
+
     def _hash(self, image: Image) -> ImageHash:
         pixel_data = list(
             image.resize((10, 10), Image_module.Resampling.LANCZOS).convert('L').getdata()
@@ -92,7 +101,7 @@ class ImageCache:
         bits = ''.join('1' if px >= avg_pixel else '0' for px in pixel_data)
         return ImageHash(f"{int(bits, 2):x}.png")
 
-    async def get(self, url: URLType, size: ImageSize | None = None) -> PhotoImage:
+    async def get(self, url: URLType, size: ImageSize | None = None) -> QPixmap:
         async with self._lock:
             image: Image | None = None
             if url in self._hashes:
@@ -129,14 +138,14 @@ class ImageCache:
         self._altered = True
         if size is None:
             size = image.size
-        photo_key = (img_hash, size)
-        if photo_key in self._photos:
-            return self._photos[photo_key]
+        pixmap_key = (img_hash, size)
+        if pixmap_key in self._pixmaps:
+            return self._pixmaps[pixmap_key]
         if image.size != size:
             try:
                 image = image.resize(size, Image_module.Resampling.LANCZOS)
             except OSError:
                 # broken image data surfaced during resize; fall back to blank placeholder
                 image = Image_module.new("RGB", size, (255, 255, 255))
-        self._photos[photo_key] = photo = PhotoImage(master=self._root, image=image)
-        return photo
+        self._pixmaps[pixmap_key] = pixmap = self._to_pixmap(image)
+        return pixmap

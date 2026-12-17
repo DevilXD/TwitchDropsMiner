@@ -101,7 +101,7 @@ class _AuthState:
     def invalidate(self, *, delete_cookies: bool = False) -> None:
         self._delattrs("access_token", "user_id")
         self._logged_in.clear()
-        self._twitch.gui.help._invalidate_button.config(state="disabled")
+        self._twitch.gui.help.set_invalidate_enabled(False)
         if delete_cookies:
             session = self._twitch._session
             if session is not None:
@@ -118,7 +118,7 @@ class _AuthState:
             "client_version",
         )
         self._logged_in.clear()
-        self._twitch.gui.help._invalidate_button.config(state="disabled")
+        self._twitch.gui.help.set_invalidate_enabled(False)
 
     async def _browser_login(self) -> str:
         import zendriver
@@ -503,7 +503,7 @@ class _AuthState:
             # update our cookie and save it
             jar.update_cookies(cookie, client_info.CLIENT_URL)
             jar.save(COOKIES_PATH)
-        self._twitch.gui.help._invalidate_button.config(state="normal")
+        self._twitch.gui.help.set_invalidate_enabled(True)
         self._logged_in.set()
 
 

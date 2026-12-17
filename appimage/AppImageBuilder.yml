@@ -46,17 +46,34 @@ AppDir:
     arch:
       - '{{ARCH_APT}}'
     sources:
-      - sourceline: deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ jammy main
-      - sourceline: deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ jammy-updates main
-      - sourceline: deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ jammy-security main
-      - sourceline: deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ jammy main
-      - sourceline: deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ jammy-updates main
-      - sourceline: deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ jammy-security main
+      - sourceline: deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ jammy main universe
+      - sourceline: deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ jammy-updates main universe
+      - sourceline: deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ jammy-security main universe
+      - sourceline: deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ jammy main universe
+      - sourceline: deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ jammy-updates main universe
+      - sourceline: deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ jammy-security main universe
         key_url: http://keyserver.ubuntu.com/pks/lookup?op=get&search=0x871920D1991BC93C
 
     include:
-      - gir1.2-ayatanaappindicator3-0.1
-      - python3-tk
+      - python3
+      # Qt comes from the PySide6 wheel, these are the system libraries its xcb and wayland
+      # platform plugins need. OpenGL/EGL libraries are left to the host system.
+      - libdbus-1-3
+      - libfontconfig1
+      - libglib2.0-0
+      - libwayland-client0
+      - libwayland-cursor0
+      - libwayland-egl1
+      - libx11-xcb1
+      - libxcb-cursor0  # universe
+      - libxcb-icccm4
+      - libxcb-image0
+      - libxcb-keysyms1
+      - libxcb-randr0
+      - libxcb-render-util0
+      - libxcb-shape0
+      - libxcb-xkb1
+      - libxkbcommon-x11-0
 
     exclude:
       - adwaita-icon-theme
@@ -150,11 +167,8 @@ AppDir:
     env:
       PATH: '${APPDIR}/usr/bin:${PATH}'
       PYTHONHOME: '${APPDIR}/usr'
-      PYTHONPATH: '${APPDIR}/usr/lib/python3.10/tkinter:${APPDIR}/usr/lib/python3.10/site-packages'
+      PYTHONPATH: '${APPDIR}/usr/lib/python3.10/site-packages'
       APPDIR_LIBRARY_PATH: '${APPDIR}/usr/lib:${APPDIR}/usr/lib/{{ARCH}}-linux-gnu:${APPDIR}/lib/{{ARCH}}-linux-gnu'
-      TCL_LIBRARY: '${APPDIR}/usr/share/tcltk/tcl8.6'
-      TK_LIBRARY: '${APPDIR}/usr/lib/tcltk/{{ARCH}}-linux-gnu/tk8.6'
-      TKPATH: '${APPDIR}/usr/lib/tcltk/{{ARCH}}-linux-gnu/tk8.6'
 
 AppImage:
   arch: '{{ARCH}}'
