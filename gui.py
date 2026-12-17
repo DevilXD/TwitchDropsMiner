@@ -8,35 +8,63 @@ import ctypes
 import asyncio
 import logging
 import plistlib
-import tkinter as tk
 from pathlib import Path
 from collections import abc
 from textwrap import dedent
 from math import log10, ceil
 from dataclasses import dataclass
-from tkinter.font import Font, nametofont
 from functools import partial, cached_property
 from datetime import datetime, timedelta, timezone
-from tkinter import Tk, ttk, StringVar, DoubleVar, IntVar
-from typing import Any, Union, Tuple, TypedDict, NoReturn, Generic, TYPE_CHECKING
+from typing import Any, TypedDict, NoReturn, cast, TYPE_CHECKING
 
-import pystray
 from yarl import URL
-from PIL.ImageTk import PhotoImage
-from PIL import Image as Image_module
-
-if sys.platform == "win32":
-    import win32api
-    import win32con
-    import win32gui
-
-if sys.platform == "darwin":
-    import AppKit
+from PySide6.QtCore import Qt, QEvent, QCoreApplication
+from PySide6.QtGui import (
+    QIcon,
+    QColor,
+    QCursor,
+    QPixmap,
+    QPalette,
+    QShortcut,
+    QKeySequence,
+    QSessionManager,
+    QFontDatabase,
+    QGuiApplication,
+)
+from PySide6.QtWidgets import (
+    QMenu,
+    QFrame,
+    QLabel,
+    QStyle,
+    QWidget,
+    QCheckBox,
+    QComboBox,
+    QGroupBox,
+    QLineEdit,
+    QTabWidget,
+    QGridLayout,
+    QHBoxLayout,
+    QListWidget,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStyleFactory,
+    QTreeWidget,
+    QVBoxLayout,
+    QApplication,
+    QHeaderView,
+    QProgressBar,
+    QPlainTextEdit,
+    QSystemTrayIcon,
+    QTreeWidgetItem,
+    QAbstractItemView,
+)
 
 from translate import _
 from cache import ImageCache
 from exceptions import MinerException, ExitRequest
-from utils import resource_path, set_root_icon, webopen, task_wrapper, Game, _T
+from utils import resource_path, webopen, task_wrapper, Game, _T
 from constants import (
     MAX_INT,
     SELF_PATH,
@@ -48,6 +76,7 @@ from constants import (
     WS_TOPICS_LIMIT,
     OUTPUT_FORMATTER,
     State,
+    URLType,
     PriorityMode,
 )
 if sys.platform == "win32":
@@ -55,6 +84,8 @@ if sys.platform == "win32":
 
 
 if TYPE_CHECKING:
+    from PySide6.QtGui import QCloseEvent, QEnterEvent, QFocusEvent, QMouseEvent
+
     from twitch import Twitch
     from channel import Channel
     from settings import Settings
@@ -62,8 +93,16 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("TwitchDrops")
-TK_PADDING = Union[int, Tuple[int, int], Tuple[int, int, int], Tuple[int, int, int, int]]
 DIGITS = ceil(log10(WS_TOPICS_LIMIT))
+# Text colors used to signal a status, as (light background, dark background) pairs.
+# The variant is picked based on the current palette, so that they stay readable in both modes.
+TONES: dict[str, tuple[str, str]] = {
+    "green": ("#008000", "#5cc85c"),
+    "yellow": ("#b8860b", "#e6b84c"),
+    "red": ("#d00000", "#ff6b6b"),
+    # background of the currently watched channel in the channel list
+    "watching": ("#b3b3b3", "#4a4a4a"),
+}
 
 
 ######################
@@ -71,7 +110,44 @@ DIGITS = ceil(log10(WS_TOPICS_LIMIT))
 ######################
 
 
-class _TKOutputHandler(logging.Handler):
+def _is_dark(palette: QPalette) -> bool:
+    return palette.color(QPalette.ColorRole.Window).lightness() < 128
+
+
+def tone_color(tone: str, palette: QPalette | None = None) -> QColor:
+    if palette is None:
+        palette = QApplication.palette()
+    if tone == "link":
+        return palette.color(QPalette.ColorRole.Link)
+    return QColor(TONES[tone][_is_dark(palette)])
+
+
+def set_tone(widget: QWidget, tone: str | None) -> None:
+    """
+    Sets the text color of the widget to the one specified by the tone.
+    Use None to restore the default text color.
+    """
+    widget.setProperty("tone", tone or '')
+    apply_tone(widget)
+
+
+def apply_tone(widget: QWidget) -> None:
+    tone: str = widget.property("tone") or ''
+    # NOTE: An empty palette makes the widget inherit all of its colors again
+    palette = QPalette()
+    if tone:
+        color = tone_color(tone)
+        palette.setColor(QPalette.ColorRole.WindowText, color)
+        palette.setColor(QPalette.ColorRole.Text, color)
+    widget.setPalette(palette)
+
+
+def char_width(widget: QWidget, chars: int) -> int:
+    # approximates the Tk way of specifying widths in characters
+    return widget.fontMetrics().horizontalAdvance('0') * chars
+
+
+class _GUIOutputHandler(logging.Handler):
     def __init__(self, output: GUIManager):
         super().__init__()
         self._output = output
@@ -80,353 +156,148 @@ class _TKOutputHandler(logging.Handler):
         self._output.print(self.format(record))
 
 
-class PlaceholderEntry(ttk.Entry):
+class _MainWindow(QMainWindow):
+    def __init__(self, manager: GUIManager):
+        super().__init__()
+        self._manager = manager
+        self.allow_close: bool = False
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.allow_close:
+            event.accept()
+            return
+        # the window itself is closed later on, at the end of the closing sequence
+        event.ignore()
+        self._manager.close()
+
+
+class PlaceholderEntry(QLineEdit):
     def __init__(
         self,
-        master: ttk.Widget,
-        *args: Any,
+        master: QWidget,
+        *,
         placeholder: str,
         prefill: str = '',
-        placeholdercolor: str = "grey60",
-        **kwargs: Any,
+        text: str = '',
+        width: int | None = None,
+        password: bool = False,
     ):
-        super().__init__(master, *args, **kwargs)
+        super().__init__(text, master)
         self._prefill: str = prefill
-        self._show: str = kwargs.get("show", '')
-        self._text_color: str = kwargs.get("foreground", '')
-        self._ph_color: str = placeholdercolor
-        self._ph_text: str = placeholder
-        self.bind("<FocusIn>", self._focus_in)
-        self.bind("<FocusOut>", self._focus_out)
-        if isinstance(self, ttk.Combobox):
-            # only bind this for comboboxes
-            self.bind("<<ComboboxSelected>>", self._combobox_select)
-        self._ph: bool = False
-        self._insert_placeholder()
+        self.setPlaceholderText(placeholder)
+        if password:
+            self.setEchoMode(QLineEdit.EchoMode.Password)
+        if width is not None:
+            self.setMinimumWidth(char_width(self, width))
 
-    def _insert_placeholder(self) -> None:
-        """
-        If we're empty, insert a placeholder, set placeholder text color and make sure it's shown.
-        If we're not empty, leave the box as is.
-        """
-        if not super().get():
-            self._ph = True
-            super().config(foreground=self._ph_color, show='')
-            super().insert("end", self._ph_text)
-
-    def _remove_placeholder(self) -> None:
-        """
-        If we've had a placeholder, clear the box and set normal text colour and show.
-        """
-        if self._ph:
-            self._ph = False
-            super().delete(0, "end")
-            super().config(foreground=self._text_color, show=self._show)
-            if self._prefill:
-                super().insert("end", self._prefill)
-
-    def _focus_in(self, event: tk.Event[PlaceholderEntry]) -> None:
-        self._remove_placeholder()
-
-    def _focus_out(self, event: tk.Event[PlaceholderEntry]) -> None:
-        self._insert_placeholder()
-
-    def _combobox_select(self, event: tk.Event[PlaceholderEntry]):
-        # combobox clears and inserts the selected value internally, bypassing the insert method.
-        # disable the placeholder flag and set the color here, so _focus_in doesn't clear the entry
-        self._ph = False
-        super().config(foreground=self._text_color, show=self._show)
-
-    def _store_option(
-        self, options: dict[str, object], name: str, attr: str, *, remove: bool = False
-    ) -> None:
-        if name in options:
-            if remove:
-                value = options.pop(name)
-            else:
-                value = options[name]
-            setattr(self, attr, value)
-
-    def configure(self, *args: Any, **kwargs: Any) -> Any:
-        options: dict[str, Any] = {}
-        if args and args[0] is not None:
-            options.update(args[0])
-        if kwargs:
-            options.update(kwargs)
-        self._store_option(options, "show", "_show")
-        self._store_option(options, "foreground", "_text_color")
-        self._store_option(options, "placeholder", "_ph_text", remove=True)
-        self._store_option(options, "prefill", "_prefill", remove=True)
-        self._store_option(options, "placeholdercolor", "_ph_color", remove=True)
-        return super().configure(**kwargs)
-
-    def config(self, *args: Any, **kwargs: Any) -> Any:
-        # because 'config = configure' makes mypy complain
-        self.configure(*args, **kwargs)
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        super().focusInEvent(event)
+        if self._prefill and not self.text():
+            self.setText(self._prefill)
 
     def get(self) -> str:
-        if self._ph:
-            return ''
-        return super().get()
-
-    def insert(self, index: str | int, content: str) -> None:
-        # when inserting into the entry externally, disable the placeholder flag
-        if not content:
-            # if an empty string was passed in
-            return
-        self._remove_placeholder()
-        super().insert(index, content)
-
-    def delete(self, first: str | int, last: str | int | None = None) -> None:
-        super().delete(first, last)
-        self._insert_placeholder()
-
-    def clear(self) -> None:
-        self.delete(0, "end")
+        return self.text()
 
     def replace(self, content: str) -> None:
-        super().delete(0, "end")
-        self.insert("end", content)
+        self.setText(content)
 
 
-class PlaceholderCombobox(PlaceholderEntry, ttk.Combobox):
-    pass
+class PlaceholderCombobox(QComboBox):
+    def __init__(self, master: QWidget, *, placeholder: str, width: int | None = None):
+        super().__init__(master)
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        if width is not None:
+            self.setMinimumContentsLength(width)
+        line_edit = self.lineEdit()
+        assert line_edit is not None
+        line_edit.setPlaceholderText(placeholder)
+        self.clear_text()
+
+    def get(self) -> str:
+        return self.currentText()
+
+    def clear_text(self) -> None:
+        self.setCurrentIndex(-1)
+        self.clearEditText()
+
+    def set_values(self, values: abc.Iterable[str]) -> None:
+        text = self.currentText()
+        self.clear()
+        self.addItems(list(values))
+        self.setCurrentIndex(-1)
+        self.setEditText(text)
 
 
-class PaddedListbox(tk.Listbox):
-    def __init__(self, master: ttk.Widget, *args, padding: TK_PADDING = (0, 0, 0, 0), **kwargs):
-        # we place the listbox inside a frame with the same background
-        # this means we need to forward the 'grid' method to the frame, not the listbox
-        self._frame = tk.Frame(master)
-        self._frame.rowconfigure(0, weight=1)
-        self._frame.columnconfigure(0, weight=1)
-        super().__init__(self._frame)
-        # mimic default listbox style with sunken relief and borderwidth of 1
-        if "relief" not in kwargs:
-            kwargs["relief"] = "sunken"
-        if "borderwidth" not in kwargs:
-            kwargs["borderwidth"] = 1
-        self.configure(*args, padding=padding, **kwargs)
-
-    def grid(self, *args, **kwargs):
-        return self._frame.grid(*args, **kwargs)
-
-    def grid_remove(self) -> None:
-        return self._frame.grid_remove()
-
-    def grid_info(self) -> tk._GridInfo:
-        return self._frame.grid_info()
-
-    def grid_forget(self) -> None:
-        return self._frame.grid_forget()
-
-    def configure(self, *args: Any, **kwargs: Any) -> Any:
-        options: dict[str, Any] = {}
-        if args and args[0] is not None:
-            options.update(args[0])
-        if kwargs:
-            options.update(kwargs)
-        # NOTE on processed options:
-        # • relief is applied to the frame only
-        # • background is copied, so that both listbox and frame change color
-        # • borderwidth is applied to the frame only
-        # bg is folded into background for easier processing
-        if "bg" in options:
-            options["background"] = options.pop("bg")
-        frame_options = {}
-        if "relief" in options:
-            frame_options["relief"] = options.pop("relief")
-        if "background" in options:
-            frame_options["background"] = options["background"]  # copy
-        if "borderwidth" in options:
-            frame_options["borderwidth"] = options.pop("borderwidth")
-        self._frame.configure(frame_options)
-        # update padding
-        if "padding" in options:
-            padding: TK_PADDING = options.pop("padding")
-            padx1: tk._ScreenUnits
-            padx2: tk._ScreenUnits
-            pady1: tk._ScreenUnits
-            pady2: tk._ScreenUnits
-            if not isinstance(padding, tuple) or len(padding) == 1:
-                if isinstance(padding, tuple):
-                    padding = padding[0]
-                padx1 = padx2 = pady1 = pady2 = padding
-            elif len(padding) == 2:
-                padx1 = padx2 = padding[0]
-                pady1 = pady2 = padding[1]
-            elif len(padding) == 3:
-                padx1, padx2 = padding[0], padding[1]
-                pady1 = pady2 = padding[2]
-            else:
-                padx1, padx2, pady1, pady2 = padding
-            super().grid(column=0, row=0, padx=(padx1, padx2), pady=(pady1, pady2), sticky="nsew")
-        else:
-            super().grid(column=0, row=0, sticky="nsew")
-        # listbox uses flat relief to blend in with the inside of the frame
-        options["relief"] = "flat"
-        return super().configure(options)
-
-    def config(self, *args: Any, **kwargs: Any) -> Any:
-        # because 'config = configure' makes mypy complain
-        self.configure(*args, **kwargs)
-
-    def configure_theme(self, *, bg: str, fg: str, sel_bg: str, sel_fg: str):
-        # Apply basic colors for dark/light mode
-        super().config(bg=bg, fg=fg, selectbackground=sel_bg, selectforeground=sel_fg)
-
-
-class MouseOverLabel(ttk.Label):
-    def __init__(self, *args, alt_text: str = '', reverse: bool = False, **kwargs) -> None:
-        self._org_text: str = ''
-        self._alt_text: str = ''
-        self._alt_reverse: bool = reverse
-        self._bind_enter: str | None = None
-        self._bind_leave: str | None = None
-        super().__init__(*args, **kwargs)
-        self.configure(text=kwargs.get("text", ''), alt_text=alt_text, reverse=reverse)
-
-    def _set_org(self, event: tk.Event[MouseOverLabel]):
-        super().config(text=self._org_text)
-
-    def _set_alt(self, event: tk.Event[MouseOverLabel]):
-        super().config(text=self._alt_text)
-
-    def configure(self, *args: Any, **kwargs: Any) -> Any:
-        options: dict[str, Any] = {}
-        if args and args[0] is not None:
-            options.update(args[0])
-        if kwargs:
-            options.update(kwargs)
-        applicable_options: set[str] = set((
-            "text",
-            "reverse",
-            "alt_text",
-        ))
-        if applicable_options.intersection(options.keys()):
-            # we need to pop some options, because they can't be passed down to the label,
-            # as that will result in an error later down the line
-            events_change: bool = False
-            if "text" in options:
-                if bool(self._org_text) != bool(options["text"]):
-                    events_change = True
-                self._org_text = options["text"]
-            if "alt_text" in options:
-                if bool(self._alt_text) != bool(options["alt_text"]):
-                    events_change = True
-                self._alt_text = options.pop("alt_text")
-            if "reverse" in options:
-                if bool(self._alt_reverse) != bool(options["reverse"]):
-                    events_change = True
-                self._alt_reverse = options.pop("reverse")
-            if self._org_text and not self._alt_text:
-                options["text"] = self._org_text
-            elif (not self._org_text or self._alt_reverse) and self._alt_text:
-                options["text"] = self._alt_text
-            if events_change:
-                if self._bind_enter is not None:
-                    self.unbind(self._bind_enter)
-                    self._bind_enter = None
-                if self._bind_leave is not None:
-                    self.unbind(self._bind_leave)
-                    self._bind_leave = None
-                if self._org_text and self._alt_text:
-                    if self._alt_reverse:
-                        self._bind_enter = self.bind("<Enter>", self._set_org)
-                        self._bind_leave = self.bind("<Leave>", self._set_alt)
-                    else:
-                        self._bind_enter = self.bind("<Enter>", self._set_alt)
-                        self._bind_leave = self.bind("<Leave>", self._set_org)
-        return super().configure(options)
-
-    def config(self, *args: Any, **kwargs: Any) -> Any:
-        # because 'config = configure' makes mypy complain
-        self.configure(*args, **kwargs)
-
-
-class LinkLabel(ttk.Label):
-    def __init__(self, *args, link: str, **kwargs) -> None:
-        self._link: str = link
-        # style provides font and foreground color
-        if "style" not in kwargs:
-            kwargs["style"] = "Link.TLabel"
-        elif not kwargs["style"]:
-            super().__init__(*args, **kwargs)
-            return
-        if "cursor" not in kwargs:
-            kwargs["cursor"] = "hand2"
-        if "padding" not in kwargs:
-            # W, N, E, S
-            kwargs["padding"] = (0, 2, 0, 2)
-        super().__init__(*args, **kwargs)
-        self.bind("<ButtonRelease-1>", lambda e: webopen(self._link))
-
-
-class SelectMenu(tk.Menubutton, Generic[_T]):
+class MouseOverLabel(QLabel):
     def __init__(
-        self,
-        master: tk.Misc,
-        *args: Any,
-        tearoff: bool = False,
-        options: dict[str, _T],
-        command: abc.Callable[[_T], Any] | None = None,
-        default: str | None = None,
-        relief: tk._Relief = "solid",
-        background: str = "white",
-        **kwargs: Any,
-    ):
-        width = max((len(k) for k in options.keys()), default=20)
-        super().__init__(
-            master, *args, background=background, relief=relief, width=width, **kwargs
-        )
-        self._menu_options: dict[str, _T] = options
-        self._command = command
-        self.menu = tk.Menu(self, tearoff=tearoff)
-        self.config(menu=self.menu)
-        for name in options.keys():
-            self.menu.add_command(label=name, command=partial(self._select, name))
-        if default is not None and default in self._menu_options:
-            self.config(text=default)
-
-    def _select(self, option: str) -> None:
-        self.config(text=option)
-        if self._command is not None:
-            self._command(self._menu_options[option])
-
-    def get(self) -> _T:
-        return self._menu_options[self.cget("text")]
-
-
-class SelectCombobox(ttk.Combobox):
-    def __init__(
-        self,
-        master: tk.Misc,
-        *args,
-        width_offset: int = 0,
-        width: int | None = None,
-        textvariable: tk.StringVar,
-        values: list[str] | tuple[str, ...],
-        command: abc.Callable[[tk.Event[SelectCombobox]], None] | None = None,
-        **kwargs,
+        self, master: QWidget, *, text: str = '', alt_text: str = '', reverse: bool = False
     ) -> None:
-        if width is None:
-            font = Font(master, ttk.Style().lookup("TCombobox", "font"))
-            # font.measure returns width in pixels, using '0' as the average character,
-            # which is 6 pixels wide. We can convert it to width in characters by dividing.
-            width = max(font.measure(v) // 6 + 1 for v in values)
-        width += width_offset
-        super().__init__(
-            master,
-            *args,
-            width=width,
-            values=values,
-            state="readonly",
-            exportselection=False,
-            textvariable=textvariable,
-            **kwargs,
-        )
+        super().__init__(master)
+        self._org_text: str = text
+        self._alt_text: str = alt_text
+        self._alt_reverse: bool = reverse
+        self._set_shown(hovered=False)
+
+    def _set_shown(self, *, hovered: bool) -> None:
+        if self._org_text and self._alt_text:
+            # show the alternative text when hovered, or the other way around if reversed
+            self.setText(self._alt_text if hovered != self._alt_reverse else self._org_text)
+        else:
+            self.setText(self._org_text or self._alt_text)
+
+    def enterEvent(self, event: QEnterEvent) -> None:
+        self._set_shown(hovered=True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._set_shown(hovered=False)
+        super().leaveEvent(event)
+
+
+class LinkLabel(QLabel):
+    def __init__(self, master: QWidget, *, link: str, text: str, tone: str = "link") -> None:
+        super().__init__(text, master)
+        self._link: str = link
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        font = self.font()
+        font.setUnderline(True)
+        self.setFont(font)
+        set_tone(self, tone)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            webopen(self._link)
+        super().mouseReleaseEvent(event)
+
+
+class SelectCombobox(QComboBox):
+    def __init__(
+        self,
+        master: QWidget,
+        *,
+        values: list[str] | tuple[str, ...],
+        current: str,
+        command: abc.Callable[[str], Any] | None = None,
+    ) -> None:
+        super().__init__(master)
+        self.addItems(list(values))
+        self.setCurrentText(current)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         if command is not None:
-            self.bind("<<ComboboxSelected>>", command)
+            # NOTE: 'activated' fires only for user selections, not for programmatic changes
+            self.activated.connect(lambda index: command(self.itemText(index)))
+
+
+def group_box(master: QWidget, title: str) -> tuple[QGroupBox, QGridLayout]:
+    frame = QGroupBox(title, master)
+    layout = QGridLayout(frame)
+    layout.setContentsMargins(6, 4, 6, 6)
+    return (frame, layout)
 
 
 ###########################################
@@ -435,17 +306,17 @@ class SelectCombobox(ttk.Combobox):
 
 
 class StatusBar:
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
-        frame = ttk.LabelFrame(master, text=_("gui", "status", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=0, row=0, columnspan=3, sticky="nsew", padx=2)
-        self._label = ttk.Label(frame)
-        self._label.grid(column=0, row=0, sticky="nsew")
+    def __init__(self, manager: GUIManager, master: QWidget, layout: QGridLayout):
+        frame, frame_layout = group_box(master, _("gui", "status", "name"))
+        layout.addWidget(frame, 0, 0, 1, 3)
+        self._label = QLabel(frame)
+        frame_layout.addWidget(self._label, 0, 0)
 
     def update(self, text: str):
-        self._label.config(text=text)
+        self._label.setText(text)
 
     def clear(self):
-        self._label.config(text='')
+        self._label.setText('')
 
 
 class _WSEntry(TypedDict):
@@ -454,33 +325,29 @@ class _WSEntry(TypedDict):
 
 
 class WebsocketStatus:
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
-        frame = ttk.LabelFrame(master, text=_("gui", "websocket", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=0, row=1, sticky="nsew", padx=2)
-        self._status_var = StringVar(frame)
-        self._topics_var = StringVar(frame)
-        ttk.Label(
-            frame,
-            text='\n'.join(
+    def __init__(self, manager: GUIManager, master: QWidget, layout: QGridLayout):
+        frame, frame_layout = group_box(master, _("gui", "websocket", "name"))
+        layout.addWidget(frame, 1, 0)
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        names = QLabel(
+            '\n'.join(
                 _("gui", "websocket", "websocket").format(id=i)
                 for i in range(1, MAX_WEBSOCKETS + 1)
             ),
-            style="MS.TLabel",
-        ).grid(column=0, row=0)
-        ttk.Label(
             frame,
-            textvariable=self._status_var,
-            width=16,
-            justify="left",
-            style="MS.TLabel",
-        ).grid(column=1, row=0)
-        ttk.Label(
-            frame,
-            textvariable=self._topics_var,
-            width=(DIGITS * 2 + 1),
-            justify="right",
-            style="MS.TLabel",
-        ).grid(column=2, row=0)
+        )
+        self._status_label = QLabel(frame)
+        self._topics_label = QLabel(frame)
+        for label in (names, self._status_label, self._topics_label):
+            label.setFont(font)
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._status_label.setMinimumWidth(char_width(self._status_label, 16))
+        self._topics_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        self._topics_label.setMinimumWidth(char_width(self._topics_label, DIGITS * 2 + 1))
+        frame_layout.addWidget(names, 0, 0)
+        frame_layout.addWidget(self._status_label, 0, 1)
+        frame_layout.addWidget(self._topics_label, 0, 2)
+        frame_layout.setRowStretch(1, 1)
         self._items: dict[int, _WSEntry | None] = {i: None for i in range(MAX_WEBSOCKETS)}
         self._update()
 
@@ -513,8 +380,8 @@ class WebsocketStatus:
             else:
                 status_lines.append(item["status"])
                 topic_lines.append(f"{item['topics']:>{DIGITS}}/{WS_TOPICS_LIMIT}")
-        self._status_var.set('\n'.join(status_lines))
-        self._topics_var.set('\n'.join(topic_lines))
+        self._status_label.setText('\n'.join(status_lines))
+        self._topics_label.setText('\n'.join(topic_lines))
 
 
 @dataclass
@@ -525,30 +392,33 @@ class LoginData:
 
 
 class LoginForm:
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
+    def __init__(self, manager: GUIManager, master: QWidget, layout: QGridLayout):
         self._manager = manager
-        self._var = StringVar(master)
-        frame = ttk.LabelFrame(master, text=_("gui", "login", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=1, row=1, sticky="nsew", padx=2)
-        frame.columnconfigure(0, weight=2)
-        frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(4, weight=1)
-        ttk.Label(frame, text=_("gui", "login", "labels")).grid(column=0, row=0)
-        ttk.Label(frame, textvariable=self._var, justify="center").grid(column=1, row=0)
-        self._login_entry = PlaceholderEntry(frame, placeholder=_("gui", "login", "username"))
-        # self._login_entry.grid(column=0, row=1, columnspan=2)
-        self._pass_entry = PlaceholderEntry(
-            frame, placeholder=_("gui", "login", "password"), show='•'
+        frame, frame_layout = group_box(master, _("gui", "login", "name"))
+        layout.addWidget(frame, 1, 1)
+        frame_layout.setColumnStretch(0, 2)
+        frame_layout.setColumnStretch(1, 1)
+        frame_layout.setRowStretch(4, 1)
+        frame_layout.addWidget(
+            QLabel(_("gui", "login", "labels"), frame), 0, 0, Qt.AlignmentFlag.AlignCenter
         )
-        # self._pass_entry.grid(column=0, row=2, columnspan=2)
+        self._label = QLabel(frame)
+        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        frame_layout.addWidget(self._label, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        # NOTE: The entries aren't currently shown, but are kept for the login data retrieval
+        self._login_entry = PlaceholderEntry(frame, placeholder=_("gui", "login", "username"))
+        self._pass_entry = PlaceholderEntry(
+            frame, placeholder=_("gui", "login", "password"), password=True
+        )
         self._token_entry = PlaceholderEntry(frame, placeholder=_("gui", "login", "twofa_code"))
-        # self._token_entry.grid(column=0, row=3, columnspan=2)
+        for entry in (self._login_entry, self._pass_entry, self._token_entry):
+            entry.hide()
 
         self._confirm = asyncio.Event()
-        self._button = ttk.Button(
-            frame, text=_("gui", "login", "button"), command=self._confirm.set, state="disabled"
-        )
-        self._button.grid(column=0, row=4, columnspan=2)
+        self._button = QPushButton(_("gui", "login", "button"), frame)
+        self._button.setEnabled(False)
+        self._button.clicked.connect(lambda: self._confirm.set())
+        frame_layout.addWidget(self._button, 4, 0, 1, 2, Qt.AlignmentFlag.AlignCenter)
         self.update(_("gui", "login", "logged_out"), None)
 
     def clear(self, login: bool = False, password: bool = False, token: bool = False):
@@ -563,10 +433,10 @@ class LoginForm:
     async def wait_for_login_press(self) -> None:
         self._confirm.clear()
         try:
-            self._button.config(state="normal")
+            self._button.setEnabled(True)
             await self._manager.coro_unless_closed(self._confirm.wait())
         finally:
-            self._button.config(state="disabled")
+            self._button.setEnabled(False)
 
     async def ask_login(self) -> LoginData:
         self.update(_("gui", "login", "required"), None)
@@ -610,99 +480,90 @@ class LoginForm:
             user_str = str(user_id)
         else:
             user_str = "-"
-        self._var.set(f"{status}\n{user_str}")
+        self._label.setText(f"{status}\n{user_str}")
 
 
-class _BaseVars(TypedDict):
-    progress: DoubleVar
-    percentage: StringVar
-    remaining: StringVar
+class _BaseWidgets(TypedDict):
+    progress: QProgressBar
+    percentage: QLabel
+    remaining: QLabel
 
 
-class _CampaignVars(_BaseVars):
-    name: StringVar
-    game: StringVar
+class _CampaignWidgets(_BaseWidgets):
+    name: QLabel
+    game: QLabel
 
 
-class _DropVars(_BaseVars):
-    rewards: StringVar
-
-
-class _ProgressVars(TypedDict):
-    campaign: _CampaignVars
-    drop: _DropVars
+class _DropWidgets(_BaseWidgets):
+    rewards: QLabel
 
 
 class CampaignProgress:
     BAR_LENGTH = 420
+    BAR_STEPS = 1000
     ALMOST_DONE_SECONDS = 10
 
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
+    def __init__(self, manager: GUIManager, master: QWidget, layout: QGridLayout):
         self._manager = manager
-        self._vars: _ProgressVars = {
-            "campaign": {
-                "name": StringVar(master),  # campaign name
-                "game": StringVar(master),  # game name
-                "progress": DoubleVar(master),  # controls the progress bar
-                "percentage": StringVar(master),  # percentage display string
-                "remaining": StringVar(master),  # time remaining string, filled via _update_time
-            },
-            "drop": {
-                "rewards": StringVar(master),  # drop rewards
-                "progress": DoubleVar(master),  # as above
-                "percentage": StringVar(master),  # as above
-                "remaining": StringVar(master),  # as above
-            },
+        frame, frame_layout = group_box(master, _("gui", "progress", "name"))
+        layout.addWidget(frame, 2, 0, 1, 2)
+        frame_layout.setColumnStretch(0, 2)
+        frame_layout.setColumnStretch(1, 1)
+        center = Qt.AlignmentFlag.AlignCenter
+
+        def new_bar() -> QProgressBar:
+            bar = QProgressBar(frame)
+            bar.setRange(0, self.BAR_STEPS)
+            bar.setTextVisible(False)
+            bar.setMinimumWidth(self.BAR_LENGTH)
+            return bar
+
+        self._campaign: _CampaignWidgets = {
+            "name": QLabel(frame),  # campaign name
+            "game": QLabel(frame),  # game name
+            "progress": new_bar(),  # the progress bar
+            "percentage": QLabel(frame),  # percentage display string
+            "remaining": QLabel(frame),  # time remaining string, filled via _update_time
         }
-        self._frame = frame = ttk.LabelFrame(
-            master, text=_("gui", "progress", "name"), padding=(4, 0, 4, 4)
+        self._drop_widgets: _DropWidgets = {
+            "rewards": QLabel(frame),  # drop rewards
+            "progress": new_bar(),  # as above
+            "percentage": QLabel(frame),  # as above
+            "remaining": QLabel(frame),  # as above
+        }
+        game_campaign = QGridLayout()
+        game_campaign.setColumnStretch(0, 1)
+        game_campaign.setColumnStretch(1, 1)
+        frame_layout.addLayout(game_campaign, 0, 0, 1, 2)
+        game_campaign.addWidget(QLabel(_("gui", "progress", "game"), frame), 0, 0, center)
+        game_campaign.addWidget(self._campaign["game"], 1, 0, center)
+        game_campaign.addWidget(QLabel(_("gui", "progress", "campaign"), frame), 0, 1, center)
+        game_campaign.addWidget(self._campaign["name"], 1, 1, center)
+        frame_layout.addWidget(
+            QLabel(_("gui", "progress", "campaign_progress"), frame), 2, 0, 2, 1, center
         )
-        frame.grid(column=0, row=2, columnspan=2, sticky="nsew", padx=2)
-        frame.columnconfigure(0, weight=2)
-        frame.columnconfigure(1, weight=1)
-        game_campaign = ttk.Frame(frame)
-        game_campaign.grid(column=0, row=0, columnspan=2, sticky="nsew")
-        game_campaign.columnconfigure(0, weight=1)
-        game_campaign.columnconfigure(1, weight=1)
-        ttk.Label(game_campaign, text=_("gui", "progress", "game")).grid(column=0, row=0)
-        ttk.Label(game_campaign, textvariable=self._vars["campaign"]["game"]).grid(column=0, row=1)
-        ttk.Label(game_campaign, text=_("gui", "progress", "campaign")).grid(column=1, row=0)
-        ttk.Label(game_campaign, textvariable=self._vars["campaign"]["name"]).grid(column=1, row=1)
-        ttk.Label(
-            frame, text=_("gui", "progress", "campaign_progress")
-        ).grid(column=0, row=2, rowspan=2)
-        ttk.Label(frame, textvariable=self._vars["campaign"]["percentage"]).grid(column=1, row=2)
-        ttk.Label(frame, textvariable=self._vars["campaign"]["remaining"]).grid(column=1, row=3)
-        ttk.Progressbar(
-            frame,
-            mode="determinate",
-            length=self.BAR_LENGTH,
-            maximum=1,
-            variable=self._vars["campaign"]["progress"],
-        ).grid(column=0, row=4, columnspan=2)
-        ttk.Separator(
-            frame, orient="horizontal"
-        ).grid(row=5, columnspan=2, sticky="ew", pady=(4, 0))
-        ttk.Label(frame, text=_("gui", "progress", "drop")).grid(column=0, row=6, columnspan=2)
-        ttk.Label(
-            frame, textvariable=self._vars["drop"]["rewards"]
-        ).grid(column=0, row=7, columnspan=2)
-        ttk.Label(
-            frame, text=_("gui", "progress", "drop_progress")
-        ).grid(column=0, row=8, rowspan=2)
-        ttk.Label(frame, textvariable=self._vars["drop"]["percentage"]).grid(column=1, row=8)
-        ttk.Label(frame, textvariable=self._vars["drop"]["remaining"]).grid(column=1, row=9)
-        ttk.Progressbar(
-            frame,
-            mode="determinate",
-            length=self.BAR_LENGTH,
-            maximum=1,
-            variable=self._vars["drop"]["progress"],
-        ).grid(column=0, row=10, columnspan=2)
+        frame_layout.addWidget(self._campaign["percentage"], 2, 1, center)
+        frame_layout.addWidget(self._campaign["remaining"], 3, 1, center)
+        frame_layout.addWidget(self._campaign["progress"], 4, 0, 1, 2)
+        separator = QFrame(frame)
+        separator.setFrameShape(QFrame.Shape.HLine)
+        separator.setFrameShadow(QFrame.Shadow.Sunken)
+        frame_layout.addWidget(separator, 5, 0, 1, 2)
+        frame_layout.addWidget(QLabel(_("gui", "progress", "drop"), frame), 6, 0, 1, 2, center)
+        frame_layout.addWidget(self._drop_widgets["rewards"], 7, 0, 1, 2, center)
+        frame_layout.addWidget(
+            QLabel(_("gui", "progress", "drop_progress"), frame), 8, 0, 2, 1, center
+        )
+        frame_layout.addWidget(self._drop_widgets["percentage"], 8, 1, center)
+        frame_layout.addWidget(self._drop_widgets["remaining"], 9, 1, center)
+        frame_layout.addWidget(self._drop_widgets["progress"], 10, 0, 1, 2)
         self._drop: TimedDrop | None = None
         self._seconds: int = 0
         self._timer_task: asyncio.Task[None] | None = None
         self.display(None)
+
+    def _set_progress(self, bar: QProgressBar, progress: float) -> None:
+        bar.setValue(round(min(max(progress, 0.0), 1.0) * self.BAR_STEPS))
 
     def _divmod(self, minutes: int) -> tuple[int, int]:
         if self._seconds < 60 and minutes > 0:
@@ -720,15 +581,13 @@ class CampaignProgress:
         else:
             drop_minutes = 0
             campaign_minutes = 0
-        drop_vars: _DropVars = self._vars["drop"]
-        campaign_vars: _CampaignVars = self._vars["campaign"]
         dseconds = self._seconds % 60
         hours, minutes = self._divmod(drop_minutes)
-        drop_vars["remaining"].set(
+        self._drop_widgets["remaining"].setText(
             _("gui", "progress", "remaining").format(time=f"{hours:>2}:{minutes:02}:{dseconds:02}")
         )
         hours, minutes = self._divmod(campaign_minutes)
-        campaign_vars["remaining"].set(
+        self._campaign["remaining"].setText(
             _("gui", "progress", "remaining").format(time=f"{hours:>2}:{minutes:02}:{dseconds:02}")
         )
 
@@ -761,28 +620,28 @@ class CampaignProgress:
 
     def display(self, drop: TimedDrop | None, *, countdown: bool = True, subone: bool = False):
         self._drop = drop
-        vars_drop = self._vars["drop"]
-        vars_campaign = self._vars["campaign"]
+        widgets_drop = self._drop_widgets
+        widgets_campaign = self._campaign
         self.stop_timer()
         if drop is None:
             # clear the drop display
-            vars_drop["rewards"].set("...")
-            vars_drop["progress"].set(0.0)
-            vars_drop["percentage"].set("-%")
-            vars_campaign["name"].set("...")
-            vars_campaign["game"].set("...")
-            vars_campaign["progress"].set(0.0)
-            vars_campaign["percentage"].set("-%")
+            widgets_drop["rewards"].setText("...")
+            self._set_progress(widgets_drop["progress"], 0.0)
+            widgets_drop["percentage"].setText("-%")
+            widgets_campaign["name"].setText("...")
+            widgets_campaign["game"].setText("...")
+            self._set_progress(widgets_campaign["progress"], 0.0)
+            widgets_campaign["percentage"].setText("-%")
             self._update_time(0)
             return
-        vars_drop["rewards"].set(drop.rewards_text())
-        vars_drop["progress"].set(drop.progress)
-        vars_drop["percentage"].set(f"{drop.progress:6.1%}")
+        widgets_drop["rewards"].setText(drop.rewards_text())
+        self._set_progress(widgets_drop["progress"], drop.progress)
+        widgets_drop["percentage"].setText(f"{drop.progress:6.1%}")
         campaign = drop.campaign
-        vars_campaign["name"].set(campaign.name)
-        vars_campaign["game"].set(campaign.game.name)
-        vars_campaign["progress"].set(campaign.progress)
-        vars_campaign["percentage"].set(
+        widgets_campaign["name"].setText(campaign.name)
+        widgets_campaign["game"].setText(campaign.game.name)
+        self._set_progress(widgets_campaign["progress"], campaign.progress)
+        widgets_campaign["percentage"].setText(
             f"{campaign.progress:6.1%} ({campaign.claimed_drops}/{campaign.total_drops})"
         )
         if countdown:
@@ -799,236 +658,151 @@ class CampaignProgress:
 
 
 class ConsoleOutput:
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
-        frame = ttk.LabelFrame(master, text=_("gui", "output"), padding=(4, 0, 4, 4))
-        frame.grid(column=0, row=3, columnspan=3, sticky="nsew", padx=2)
+    def __init__(self, manager: GUIManager, master: QWidget, layout: QGridLayout):
+        frame, frame_layout = group_box(master, _("gui", "output"))
+        layout.addWidget(frame, 3, 0, 1, 3)
         # tell master frame that the containing row can expand
-        master.rowconfigure(3, weight=1)
-        frame.rowconfigure(0, weight=1)  # let the frame expand
-        frame.columnconfigure(0, weight=1)
-        xscroll = ttk.Scrollbar(frame, orient="horizontal")
-        yscroll = ttk.Scrollbar(frame, orient="vertical")
-        self._text = tk.Text(
-            frame,
-            width=52,
-            height=10,
-            wrap="none",
-            state="disabled",
-            exportselection=False,
-            xscrollcommand=xscroll.set,
-            yscrollcommand=yscroll.set,
+        layout.setRowStretch(3, 1)
+        self._text = QPlainTextEdit(frame)
+        self._text.setReadOnly(True)
+        self._text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self._text.setMinimumSize(
+            char_width(self._text, 52), self._text.fontMetrics().lineSpacing() * 10
         )
-        xscroll.config(command=self._text.xview)
-        yscroll.config(command=self._text.yview)
-        self._text.grid(column=0, row=0, sticky="nsew")
-        xscroll.grid(column=0, row=1, sticky="ew")
-        yscroll.grid(column=1, row=0, sticky="ns")
+        frame_layout.addWidget(self._text, 0, 0)
 
     def print(self, message: str):
         stamp = datetime.now().strftime("%X")
         if '\n' in message:
             message = message.replace('\n', f"\n{stamp}: ")
-        self._text.config(state="normal")
-        self._text.insert("end", f"{stamp}: {message}\n")
-        self._text.see("end")  # scroll to the newly added line
-        self._text.config(state="disabled")
-
-    def configure_theme(self, *, bg: str, fg: str, sel_bg: str, sel_fg: str):
-        # Apply colors to the Tk Text widget used for console output
-        self._text.config(
-            bg=bg,
-            fg=fg,
-            insertbackground=fg,
-            selectbackground=sel_bg,
-            selectforeground=sel_fg,
-        )
+        self._text.appendPlainText(f"{stamp}: {message}")
+        # scroll to the newly added line
+        scrollbar = self._text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
 
 
-class _Buttons(TypedDict):
-    frame: ttk.Frame
-    switch: ttk.Button
+class _ChannelItem(QTreeWidgetItem):
+    def __lt__(self, other: QTreeWidgetItem) -> bool:
+        tree = self.treeWidget()
+        column: int = tree.sortColumn() if tree is not None else 0
+        if column == ChannelList.COLUMNS.index("viewers"):
+            # sort viewers numerically, channels without a viewer count go last
+            return int(self.text(column) or -1) < int(other.text(column) or -1)
+        return self.text(column).casefold() < other.text(column).casefold()
 
 
 class ChannelList:
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
+    COLUMNS = ("channel", "status", "game", "drops", "viewers", "acl_base")
+
+    def __init__(self, manager: GUIManager, master: QWidget, layout: QGridLayout):
         self._manager = manager
-        frame = ttk.LabelFrame(master, text=_("gui", "channels", "name"), padding=(4, 0, 4, 4))
-        frame.grid(column=2, row=1, rowspan=2, sticky="nsew", padx=2)
+        frame, frame_layout = group_box(master, _("gui", "channels", "name"))
+        layout.addWidget(frame, 1, 2, 2, 1)
         # tell master frame that the containing column can expand
-        master.columnconfigure(2, weight=1)
-        frame.rowconfigure(1, weight=1)
-        frame.columnconfigure(0, weight=1)
-        buttons_frame = ttk.Frame(frame)
-        self._buttons: _Buttons = {
-            "frame": buttons_frame,
-            "switch": ttk.Button(
-                buttons_frame,
-                text=_("gui", "channels", "switch"),
-                state="disabled",
-                command=manager._twitch.state_change(State.CHANNEL_SWITCH),
-            ),
+        layout.setColumnStretch(2, 1)
+        frame_layout.setRowStretch(1, 1)
+        self._switch_button = QPushButton(_("gui", "channels", "switch"), frame)
+        self._switch_button.setEnabled(False)
+        switch_state = manager._twitch.state_change(State.CHANNEL_SWITCH)
+        self._switch_button.clicked.connect(lambda: switch_state())
+        frame_layout.addWidget(self._switch_button, 0, 0, Qt.AlignmentFlag.AlignCenter)
+        self._table = table = QTreeWidget(frame)
+        table.setRootIsDecorated(False)
+        table.setUniformRowHeights(True)
+        table.setAllColumnsShowFocus(True)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setColumnCount(len(self.COLUMNS))
+        headings = {
+            "channel": _("gui", "channels", "headings", "channel"),
+            "status": _("gui", "channels", "headings", "status"),
+            "game": _("gui", "channels", "headings", "game"),
+            "drops": "🎁",
+            "viewers": _("gui", "channels", "headings", "viewers"),
+            "acl_base": "📋",
         }
-        buttons_frame.grid(column=0, row=0, columnspan=2)
-        self._buttons["switch"].grid(column=0, row=0)
-        scroll = ttk.Scrollbar(frame, orient="vertical")
-        self._table = table = ttk.Treeview(
-            frame,
-            # columns definition is updated by _add_column
-            yscrollcommand=scroll.set,
-        )
-        scroll.config(command=table.yview)
-        table.grid(column=0, row=1, sticky="nsew")
-        scroll.grid(column=1, row=1, sticky="ns")
-        self._font = Font(frame, manager._style.lookup("Treeview", "font"))
-        self._const_width: set[str] = set()
-        table.tag_configure("watching", background="gray70")
-        table.bind("<Button-1>", self._disable_column_resize)
-        table.bind("<<TreeviewSelect>>", self._selected)
-        self._add_column("#0", '', width=0)
-        self._add_column(
-            "channel", _("gui", "channels", "headings", "channel"), width=100, anchor='w'
-        )
-        self._add_column(
-            "status",
-            _("gui", "channels", "headings", "status"),
-            width_template=[
-                _("gui", "channels", "online"),
-                _("gui", "channels", "pending"),
-                _("gui", "channels", "offline"),
-            ],
-        )
-        self._add_column("game", _("gui", "channels", "headings", "game"), width=50)
-        self._add_column("drops", "🎁", width_template="✔")
-        self._add_column(
-            "viewers", _("gui", "channels", "headings", "viewers"), width_template="1234567"
-        )
-        self._add_column("acl_base", "📋", width_template="✔")
+        table.setHeaderLabels([headings[cid] for cid in self.COLUMNS])
+        header = table.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionsMovable(False)
+        header_item = table.headerItem()
+        for i, cid in enumerate(self.COLUMNS):
+            if cid != "channel":
+                header_item.setTextAlignment(i, Qt.AlignmentFlag.AlignCenter)
+        # keep the insertion order until the user clicks on one of the headings
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        table.setSortingEnabled(True)
+        table.itemSelectionChanged.connect(self._selected)
+        frame_layout.addWidget(table, 1, 0)
         self._channel_map: dict[str, Channel] = {}
+        self._items: dict[str, _ChannelItem] = {}
+        self._watching: str | None = None
 
-    def _add_column(
-        self,
-        cid: str,
-        name: str,
-        *,
-        anchor: tk._Anchor = "center",
-        width: int | None = None,
-        width_template: str | list[str] | None = None,
-    ):
-        table = self._table
-        # NOTE: we don't do this for the icon column
-        if cid != "#0":
-            # we need to save the column settings and headings before modifying the columns...
-            columns: tuple[str, ...] = table.cget("columns") or ()
-            column_settings: dict[str, tuple[str, tk._Anchor, int, int]] = {}
-            for s_cid in columns:
-                s_column = table.column(s_cid)
-                assert s_column is not None
-                s_heading = table.heading(s_cid)
-                assert s_heading is not None
-                column_settings[s_cid] = (
-                    s_heading["text"], s_heading["anchor"], s_column["width"], s_column["minwidth"]
-                )
-            # ..., then add the column
-            table.config(columns=columns + (cid,))
-            # ..., and then restore column settings and headings afterwards
-            for s_cid, (s_name, s_anchor, s_width, s_minwidth) in column_settings.items():
-                table.heading(s_cid, text=s_name, anchor=s_anchor)
-                table.column(s_cid, minwidth=s_minwidth, width=s_width, stretch=False)
-        # set heading and column settings for the new column
-        if width_template is not None:
-            if isinstance(width_template, str):
-                width = self._measure(width_template)
-            else:
-                width = max((self._measure(template) for template in width_template), default=20)
-            self._const_width.add(cid)
-        assert width is not None
-        table.heading(cid, text=name, anchor=anchor)
-        table.column(cid, minwidth=width, width=width, stretch=False)
-
-    def _disable_column_resize(self, event):
-        if self._table.identify_region(event.x, event.y) == "separator":
-            return "break"
-
-    def _selected(self, event):
-        selection = self._table.selection()
-        if selection:
-            self._buttons["switch"].config(state="normal")
-        else:
-            self._buttons["switch"].config(state="disabled")
-
-    def _measure(self, text: str) -> int:
-        # we need this because columns have 9-10 pixels of padding that cuts text off
-        return self._font.measure(text) + 10
-
-    def _redraw(self):
-        # this forces a redraw that recalculates widget width
-        self._table.event_generate("<<ThemeChanged>>")
-
-    def _adjust_width(self, column: str, value: str):
-        # causes the column to expand if the value's width is greater than the current width
-        if column in self._const_width:
-            return
-        value_width = self._measure(value)
-        curr_width = self._table.column(column, "width")
-        if value_width > curr_width:
-            self._table.column(column, width=value_width)
-            self._redraw()
-
-    def shrink(self):
-        # causes the columns to shrink back after long values have been removed from it
-        columns = self._table.cget("columns")
-        iids = self._table.get_children()
-        for column in columns:
-            if column in self._const_width:
-                continue
-            if iids:
-                # table has at least one item
-                width = max(self._measure(self._table.set(i, column)) for i in iids)
-                self._table.column(column, width=width)
-            else:
-                # no items - use minwidth
-                minwidth = self._table.column(column, "minwidth")
-                self._table.column(column, width=minwidth)
-        self._redraw()
+    def _selected(self):
+        self._switch_button.setEnabled(bool(self._table.selectedItems()))
 
     def _set(self, iid: str, column: str, value: str):
-        self._table.set(iid, column, value)
-        self._adjust_width(column, value)
+        self._items[iid].setText(self.COLUMNS.index(column), value)
 
     def _insert(self, iid: str, values: dict[str, str]):
-        to_insert: list[str] = []
-        for cid in self._table.cget("columns"):
-            value = values[cid]
-            to_insert.append(value)
-            self._adjust_width(cid, value)
-        self._table.insert(parent='', index="end", iid=iid, values=to_insert)
+        item = _ChannelItem([values[cid] for cid in self.COLUMNS])
+        for i, cid in enumerate(self.COLUMNS):
+            if cid != "channel":
+                item.setTextAlignment(i, Qt.AlignmentFlag.AlignCenter)
+        self._items[iid] = item
+        self._table.addTopLevelItem(item)
+
+    def _paint_watching(self, item: QTreeWidgetItem, watching: bool) -> None:
+        for column in range(len(self.COLUMNS)):
+            if watching:
+                item.setBackground(column, tone_color("watching"))
+                item.setForeground(
+                    column, QApplication.palette().color(QPalette.ColorRole.Text)
+                )
+            else:
+                item.setData(column, Qt.ItemDataRole.BackgroundRole, None)
+                item.setData(column, Qt.ItemDataRole.ForegroundRole, None)
+
+    def apply_theme(self) -> None:
+        if self._watching is not None and (item := self._items.get(self._watching)) is not None:
+            self._paint_watching(item, True)
 
     def clear_watching(self):
-        for iid in self._table.tag_has("watching"):
-            self._table.item(iid, tags='')
+        if self._watching is not None and (item := self._items.get(self._watching)) is not None:
+            self._paint_watching(item, False)
+        self._watching = None
 
     def set_watching(self, channel: Channel):
         self.clear_watching()
         iid = channel.iid
-        self._table.item(iid, tags="watching")
-        self._table.see(iid)
+        item = self._items.get(iid)
+        if item is None:
+            # the channel isn't on the list
+            return
+        self._watching = iid
+        self._paint_watching(item, True)
+        self._table.scrollToItem(item)
 
     def get_selection(self) -> Channel | None:
         if not self._channel_map:
             return None
-        selection = self._table.selection()
+        selection = self._table.selectedItems()
         if not selection:
             return None
-        return self._channel_map[selection[0]]
+        for iid, item in self._items.items():
+            if item is selection[0]:
+                return self._channel_map[iid]
+        return None
 
     def clear_selection(self):
-        self._table.selection_set('')
+        self._table.clearSelection()
 
     def clear(self):
-        iids = self._table.get_children()
-        self._table.delete(*iids)
+        self._table.clear()
+        self._items.clear()
         self._channel_map.clear()
-        self.shrink()
+        self._watching = None
 
     def display(self, channel: Channel, *, add: bool = False):
         iid = channel.iid
@@ -1074,34 +848,42 @@ class ChannelList:
 
     def remove(self, channel: Channel):
         iid = channel.iid
-        del self._channel_map[iid]
-        self._table.delete(iid)
+        self._channel_map.pop(iid, None)
+        item = self._items.pop(iid, None)
+        if self._watching == iid:
+            self._watching = None
+        if item is not None:
+            index = self._table.indexOfTopLevelItem(item)
+            if index >= 0:
+                self._table.takeTopLevelItem(index)
 
 
 class TrayIcon:
     TITLE = "Twitch Drops Miner"
 
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
+    def __init__(self, manager: GUIManager, master: QTabWidget):
         self._manager = manager
-        self.icon: pystray.Icon | None = None  # type: ignore[unused-ignore]
-        self._icon_images: dict[str, Image_module.Image] = {
-            "pickaxe": Image_module.open(resource_path("icons/pickaxe.ico")),
-            "active": Image_module.open(resource_path("icons/active.ico")),
-            "idle": Image_module.open(resource_path("icons/idle.ico")),
-            "error": Image_module.open(resource_path("icons/error.ico")),
-            "maint": Image_module.open(resource_path("icons/maint.ico")),
+        self.icon: QSystemTrayIcon | None = None
+        self._menu: QMenu | None = None
+        self._icon_images: dict[str, QIcon] = {
+            "pickaxe": QIcon(str(resource_path("icons/pickaxe.ico"))),
+            "active": QIcon(str(resource_path("icons/active.ico"))),
+            "idle": QIcon(str(resource_path("icons/idle.ico"))),
+            "error": QIcon(str(resource_path("icons/error.ico"))),
+            "maint": QIcon(str(resource_path("icons/maint.ico"))),
         }
         self._icon_state: str = "pickaxe"
-        self._button = ttk.Button(master, command=self.minimize, text=_("gui", "tray", "minimize"))
-
+        self._button = QPushButton(_("gui", "tray", "minimize"), master)
+        self._button.clicked.connect(lambda: self.minimize())
         # Hides Tray button for macOS
         if sys.platform != "darwin":
-            self._button.grid(column=0, row=0, sticky="ne")
+            master.setCornerWidget(self._button, Qt.Corner.TopRightCorner)
+        else:
+            self._button.hide()
 
-    def __del__(self) -> None:
-        self.stop()
-        for icon_image in self._icon_images.values():
-            icon_image.close()
+    @staticmethod
+    def available() -> bool:
+        return QSystemTrayIcon.isSystemTrayAvailable()
 
     def _shorten(self, text: str, by_len: int, min_len: int) -> str:
         if (text_len := len(text)) <= min_len + 3 or by_len <= 0:
@@ -1134,29 +916,35 @@ class TrayIcon:
             raise MinerException(f"Title couldn't be shortened: {''.join(title_parts)}")
         return ''.join(title_parts)
 
+    def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore()
+
     def _start(self):
-        loop = asyncio.get_running_loop()
         drop = self._manager.progress._drop
-
-        # we need this because tray icon lives in a separate thread
-        def bridge(func):
-            return lambda: loop.call_soon_threadsafe(func)
-
-        menu = pystray.Menu(
-            pystray.MenuItem(_("gui", "tray", "show"), bridge(self.restore), default=True),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem(_("gui", "tray", "quit"), bridge(self.quit)),
-        )
-        self.icon = pystray.Icon(
-            "twitch_miner", self._icon_images[self._icon_state], self.get_title(drop), menu
-        )
-        # self.icon.run_detached()
-        loop.run_in_executor(None, self.icon.run)
+        self._menu = menu = QMenu(self._manager._window)
+        show_action = menu.addAction(_("gui", "tray", "show"))
+        show_action.triggered.connect(lambda: self.restore())
+        menu.setDefaultAction(show_action)
+        menu.addSeparator()
+        menu.addAction(_("gui", "tray", "quit")).triggered.connect(lambda: self.quit())
+        self.icon = QSystemTrayIcon(self._icon_images[self._icon_state], self._manager._window)
+        self.icon.setToolTip(self.get_title(drop))
+        self.icon.setContextMenu(menu)
+        self.icon.activated.connect(self._on_activated)
+        self.icon.show()
 
     def stop(self):
         if self.icon is not None:
-            self.icon.stop()
+            self.icon.hide()
+            self.icon.deleteLater()
             self.icon = None
+        if self._menu is not None:
+            self._menu.deleteLater()
+            self._menu = None
 
     def quit(self):
         self._manager.close()
@@ -1164,285 +952,232 @@ class TrayIcon:
     def minimize(self):
         if sys.platform == "darwin":
             return
+        window = self._manager._window
+        if not self.available():
+            # there's no tray to hide into - just minimize the window instead
+            window.showMinimized()
+            return
         if self.icon is None:
             self._start()
         else:
-            self.icon.visible = True
-        self._manager._root.withdraw()
+            self.icon.show()
+        window.hide()
 
     def restore(self):
         if self.icon is not None:
-            # self.stop()
-            self.icon.visible = False
-        self._manager._root.deiconify()
+            self.icon.hide()
+        window = self._manager._window
+        window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
+        window.show()
+        window.raise_()
+        window.activateWindow()
 
-    def notify(
-        self, message: str, title: str | None = None, duration: float = 10
-    ) -> asyncio.Task[None] | None:
+    def notify(self, message: str, title: str | None = None, duration: float = 10) -> None:
         # do nothing if the user disabled notifications
         if not self._manager._twitch.settings.tray_notifications:
             return None
         if self.icon is not None:
-            icon = self.icon  # nonlocal scope bind
-
-            async def notifier():
-                icon.notify(message, title)
-                await asyncio.sleep(duration)
-                icon.remove_notification()
-
-            return asyncio.create_task(notifier())
+            self.icon.showMessage(
+                title or self.TITLE,
+                message,
+                self._icon_images[self._icon_state],
+                int(duration * 1000),
+            )
         return None
 
     def update_title(self, drop: TimedDrop | None):
         if self.icon is not None:
-            self.icon.title = self.get_title(drop)
+            self.icon.setToolTip(self.get_title(drop))
 
     def change_icon(self, state: str):
         if state not in self._icon_images:
             raise ValueError("Invalid icon state")
         self._icon_state = state
         if self.icon is not None:
-            self.icon.icon = self._icon_images[state]
+            self.icon.setIcon(self._icon_images[state])
 
 
 class Notebook:
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
-        self._nb = ttk.Notebook(master)
-        self._nb.grid(column=0, row=0, sticky="nsew")
-        master.rowconfigure(0, weight=1)
-        master.columnconfigure(0, weight=1)
+    def __init__(self, manager: GUIManager, master: QMainWindow):
+        self._nb = QTabWidget(master)
+        self._nb.setDocumentMode(False)
+        master.setCentralWidget(self._nb)
         # prevent entries from being selected after switching tabs
-        self._nb.bind("<<NotebookTabChanged>>", lambda event: manager._root.focus_set())
+        self._nb.currentChanged.connect(lambda index: manager.clear_focus())
 
-    def add_tab(self, widget: ttk.Widget, *, name: str, **kwargs):
-        kwargs.pop("text", None)
-        if "sticky" not in kwargs:
-            kwargs["sticky"] = "nsew"
-        self._nb.add(widget, text=name, **kwargs)
+    @property
+    def widget(self) -> QTabWidget:
+        return self._nb
+
+    def add_tab(self, widget: QWidget, *, name: str):
+        self._nb.addTab(widget, name)
 
     def current_tab(self) -> int:
-        return self._nb.index("current")
+        return self._nb.currentIndex()
 
-    def add_view_event(self, callback: abc.Callable[[tk.Event[ttk.Notebook]], Any]):
-        self._nb.bind("<<NotebookTabChanged>>", callback, True)
+    def add_view_event(self, callback: abc.Callable[[int], Any]):
+        self._nb.currentChanged.connect(callback)
 
 
 class CampaignDisplay(TypedDict):
-    frame: ttk.Frame
-    status: ttk.Label
+    frame: QFrame
+    status: QLabel
 
 
 class InventoryOverview:
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
+    def __init__(self, manager: GUIManager, master: QWidget):
         self._manager = manager
         self._cache: ImageCache = manager._cache
         self._settings: Settings = manager._twitch.settings
-        self._filters = {
-            "not_linked": IntVar(
-                master, self._settings.priority_mode is PriorityMode.PRIORITY_ONLY
-            ),
-            "upcoming": IntVar(master, 1),
-            "expired": IntVar(master, 0),
-            "excluded": IntVar(master, 0),
-            "finished": IntVar(master, 0),
-        }
-        manager.tabs.add_view_event(self._on_tab_switched)
+        layout = QVBoxLayout(master)
         # Filtering options
-        filter_frame = ttk.LabelFrame(
-            master, text=_("gui", "inventory", "filter", "name"), padding=(4, 0, 4, 4)
-        )
-        LABEL_SPACING = 20
-        filter_frame.grid(column=0, row=0, columnspan=2, sticky="nsew")
-        ttk.Label(
-            filter_frame, text=_("gui", "inventory", "filter", "show"), padding=(0, 0, 10, 0)
-        ).grid(column=0, row=0)
-        icolumn = 0
-        ttk.Checkbutton(
-            filter_frame, variable=self._filters["not_linked"]
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Label(
-            filter_frame,
-            text=_("gui", "inventory", "filter", "not_linked"),
-            padding=(0, 0, LABEL_SPACING, 0),
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Checkbutton(
-            filter_frame, variable=self._filters["upcoming"]
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Label(
-            filter_frame,
-            text=_("gui", "inventory", "filter", "upcoming"),
-            padding=(0, 0, LABEL_SPACING, 0),
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Checkbutton(
-            filter_frame, variable=self._filters["expired"]
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Label(
-            filter_frame,
-            text=_("gui", "inventory", "filter", "expired"),
-            padding=(0, 0, LABEL_SPACING, 0),
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Checkbutton(
-            filter_frame, variable=self._filters["excluded"]
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Label(
-            filter_frame,
-            text=_("gui", "inventory", "filter", "excluded"),
-            padding=(0, 0, LABEL_SPACING, 0),
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Checkbutton(
-            filter_frame, variable=self._filters["finished"]
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Label(
-            filter_frame,
-            text=_("gui", "inventory", "filter", "finished"),
-            padding=(0, 0, LABEL_SPACING, 0),
-        ).grid(column=(icolumn := icolumn + 1), row=0)
-        ttk.Button(
-            filter_frame, text=_("gui", "inventory", "filter", "refresh"), command=self.refresh
-        ).grid(column=(icolumn := icolumn + 1), row=0)
+        filter_frame = QGroupBox(_("gui", "inventory", "filter", "name"), master)
+        filter_layout = QHBoxLayout(filter_frame)
+        filter_layout.setContentsMargins(6, 4, 6, 6)
+        filter_layout.setSpacing(20)
+        filter_layout.addWidget(QLabel(_("gui", "inventory", "filter", "show"), filter_frame))
+        self._filters: dict[str, QCheckBox] = {}
+        initial: dict[str, bool] = {
+            "not_linked": self._settings.priority_mode is PriorityMode.PRIORITY_ONLY,
+            "upcoming": True,
+            "expired": False,
+            "excluded": False,
+            "finished": False,
+        }
+        for name, checked in initial.items():
+            checkbox = QCheckBox(_("gui", "inventory", "filter", name), filter_frame)
+            checkbox.setChecked(checked)
+            self._filters[name] = checkbox
+            filter_layout.addWidget(checkbox)
+        refresh = QPushButton(_("gui", "inventory", "filter", "refresh"), filter_frame)
+        refresh.clicked.connect(lambda: self.refresh())
+        filter_layout.addWidget(refresh)
+        filter_layout.addStretch(1)
+        layout.addWidget(filter_frame)
         # Inventory view
-        self._canvas = tk.Canvas(master, scrollregion=(0, 0, 0, 0))
-        self._canvas.grid(column=0, row=1, sticky="nsew")
-        master.rowconfigure(1, weight=1)
-        master.columnconfigure(0, weight=1)
-        xscroll = ttk.Scrollbar(master, orient="horizontal", command=self._canvas.xview)
-        xscroll.grid(column=0, row=2, sticky="ew")
-        yscroll = ttk.Scrollbar(master, orient="vertical", command=self._canvas.yview)
-        yscroll.grid(column=1, row=1, sticky="ns")
-        self._canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
-        self._canvas.bind("<Configure>", self._canvas_update)
-        self._main_frame = ttk.Frame(self._canvas)
-        self._canvas.bind(
-            "<Enter>", lambda e: self._canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        )
-        self._canvas.bind("<Leave>", lambda e: self._canvas.unbind_all("<MouseWheel>"))
-        self._canvas.create_window(0, 0, anchor="nw", window=self._main_frame)
+        self._scroll = QScrollArea(master)
+        self._scroll.setWidgetResizable(True)
+        self._main_frame = QWidget()
+        self._main_layout = QVBoxLayout(self._main_frame)
+        self._main_layout.setContentsMargins(0, 0, 0, 0)
+        self._main_layout.setSpacing(6)
+        self._main_layout.addStretch(1)
+        self._scroll.setWidget(self._main_frame)
+        layout.addWidget(self._scroll, 1)
         self._campaigns: dict[DropsCampaign, CampaignDisplay] = {}
-        self._drops: dict[str, ttk.Label] = {}
-
-    def configure_theme(self, *, bg: str):
-        # Canvas background needs manual control
-        self._canvas.configure(bg=bg)
+        self._drops: dict[str, QLabel] = {}
+        manager.tabs.add_view_event(self._on_tab_switched)
 
     def _update_visibility(self, campaign: DropsCampaign):
         # True if the campaign is supposed to show, False makes it hidden.
         frame = self._campaigns[campaign]["frame"]
-        not_linked = bool(self._filters["not_linked"].get())
-        expired = bool(self._filters["expired"].get())
-        excluded = bool(self._filters["excluded"].get())
-        upcoming = bool(self._filters["upcoming"].get())
-        finished = bool(self._filters["finished"].get())
+        not_linked = self._filters["not_linked"].isChecked()
+        expired = self._filters["expired"].isChecked()
+        excluded = self._filters["excluded"].isChecked()
+        upcoming = self._filters["upcoming"].isChecked()
+        finished = self._filters["finished"].isChecked()
         priority_only = self._settings.priority_mode is PriorityMode.PRIORITY_ONLY
-        if (
+        game_name: str = campaign.game.name
+        frame.setVisible(
             campaign.required_minutes > 0  # don't show sub-only campaigns
             and (not_linked or campaign.eligible)
             and (campaign.active or upcoming and campaign.upcoming or expired and campaign.expired)
             and (
+                # NOTE: exclusion always wins, same as in the miner itself
                 excluded or (
-                    campaign.game.name not in self._settings.exclude
-                    and not priority_only or campaign.game.name in self._settings.priority
+                    game_name not in self._settings.exclude
+                    and (not priority_only or game_name in self._settings.priority)
                 )
             )
             and (finished or not campaign.finished)
-        ):
-            frame.grid()
-        else:
-            frame.grid_remove()
+        )
 
-    def _on_tab_switched(self, event: tk.Event[ttk.Notebook]) -> None:
-        if self._manager.tabs.current_tab() == 1:
+    def _on_tab_switched(self, index: int) -> None:
+        if index == 1:
             # refresh only if we're switching to the tab
             self.refresh()
 
     def get_status(self, campaign: DropsCampaign) -> tuple[str, str]:
         if campaign.active:
             status_text: str = _("gui", "inventory", "status", "active")
-            status_color: str = "green"
+            status_tone: str = "green"
         elif campaign.upcoming:
             status_text = _("gui", "inventory", "status", "upcoming")
-            status_color = "goldenrod"
+            status_tone = "yellow"
         else:
             status_text = _("gui", "inventory", "status", "expired")
-            status_color = "red"
-        return (status_text, status_color)
+            status_tone = "red"
+        return (status_text, status_tone)
 
     def refresh(self):
         for campaign in self._campaigns:
             # status
             status_label = self._campaigns[campaign]["status"]
-            status_text, status_color = self.get_status(campaign)
-            status_label.config(text=status_text, foreground=status_color)
+            status_text, status_tone = self.get_status(campaign)
+            status_label.setText(status_text)
+            set_tone(status_label, status_tone)
             # visibility
             self._update_visibility(campaign)
-        self._canvas_update()
-
-    def _canvas_update(self, event: tk.Event[tk.Canvas] | None = None):
-        self._canvas.update_idletasks()
-        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
-
-    def _on_mousewheel(self, event: tk.Event[tk.Misc]):
-        delta = -1 if event.delta > 0 else 1
-        state: int = event.state if isinstance(event.state, int) else 0
-        if state & 1:
-            scroll = self._canvas.xview_scroll
-        else:
-            scroll = self._canvas.yview_scroll
-        scroll(delta, "units")
 
     async def add_campaign(self, campaign: DropsCampaign) -> None:
-        campaign_frame = ttk.Frame(self._main_frame, relief="ridge", borderwidth=1, padding=4)
-        campaign_frame.grid(column=0, row=len(self._campaigns), sticky="nsew", pady=3)
-        campaign_frame.rowconfigure(4, weight=1)
-        campaign_frame.columnconfigure(1, weight=1)
-        campaign_frame.columnconfigure(3, weight=10000)
+        campaign_frame = QFrame(self._main_frame)
+        campaign_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        campaign_frame.setFrameShadow(QFrame.Shadow.Raised)
+        # a slightly different background keeps the cards apart in both light and dark mode
+        campaign_frame.setBackgroundRole(QPalette.ColorRole.AlternateBase)
+        campaign_frame.setAutoFillBackground(True)
+        campaign_frame.hide()
+        # keep the stretch item at the end
+        self._main_layout.insertWidget(self._main_layout.count() - 1, campaign_frame)
+        frame_layout = QGridLayout(campaign_frame)
+        frame_layout.setContentsMargins(4, 4, 4, 4)
+        frame_layout.setRowStretch(4, 1)
+        frame_layout.setColumnStretch(3, 1)
+        top_left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         # Name
-        ttk.Label(
-            campaign_frame, text=campaign.name, takefocus=False, width=45
-        ).grid(column=0, row=0, columnspan=2, sticky="w")
+        name_label = QLabel(campaign.name, campaign_frame)
+        name_label.setFixedWidth(char_width(name_label, 45))
+        name_label.setWordWrap(True)
+        frame_layout.addWidget(name_label, 0, 0, 1, 2)
         # Status
-        status_text, status_color = self.get_status(campaign)
-        status_label = ttk.Label(
-            campaign_frame, text=status_text, takefocus=False, foreground=status_color
-        )
-        status_label.grid(column=1, row=1, sticky="w", padx=4)
+        status_text, status_tone = self.get_status(campaign)
+        status_label = QLabel(status_text, campaign_frame)
+        set_tone(status_label, status_tone)
+        frame_layout.addWidget(status_label, 1, 1, top_left)
         # NOTE: We have to save the campaign's frame and status before any awaits happen,
-        # otherwise the len(self._campaigns) call may overwrite an existing frame,
+        # otherwise the campaigns may end up in a different order,
         # if the campaigns are added concurrently.
         self._campaigns[campaign] = {
             "frame": campaign_frame,
             "status": status_label,
         }
         # Starts / Ends
-        MouseOverLabel(
-            campaign_frame,
-            text=_("gui", "inventory", "ends").format(
-                time=campaign.ends_at.astimezone().replace(microsecond=0, tzinfo=None)
+        frame_layout.addWidget(
+            MouseOverLabel(
+                campaign_frame,
+                text=_("gui", "inventory", "ends").format(
+                    time=campaign.ends_at.astimezone().replace(microsecond=0, tzinfo=None)
+                ),
+                alt_text=_("gui", "inventory", "starts").format(
+                    time=campaign.starts_at.astimezone().replace(microsecond=0, tzinfo=None)
+                ),
+                reverse=campaign.upcoming,
             ),
-            alt_text=_("gui", "inventory", "starts").format(
-                time=campaign.starts_at.astimezone().replace(microsecond=0, tzinfo=None)
-            ),
-            reverse=campaign.upcoming,
-            takefocus=False,
-        ).grid(column=1, row=2, sticky="w", padx=4)
+            2, 1, top_left,
+        )
         # Linking status
+        link_label: QLabel
         if campaign.eligible:
-            link_kwargs = {
-                "style": '',
-                "text": _("gui", "inventory", "status", "linked"),
-                "foreground": "green",
-            }
+            link_label = QLabel(_("gui", "inventory", "status", "linked"), campaign_frame)
+            set_tone(link_label, "green")
         else:
-            link_kwargs = {
-                "text": _("gui", "inventory", "status", "not_linked"),
-                "foreground": "red",
-            }
-        LinkLabel(
-            campaign_frame,
-            link=campaign.link_url,
-            takefocus=False,
-            padding=0,
-            **link_kwargs,
-        ).grid(column=1, row=3, sticky="w", padx=4)
+            link_label = LinkLabel(
+                campaign_frame,
+                link=campaign.link_url,
+                text=_("gui", "inventory", "status", "not_linked"),
+                tone="red",
+            )
+        frame_layout.addWidget(link_label, 3, 1, top_left)
         # ACL channels
         acl = campaign.allowed_channels
         if acl:
@@ -1455,58 +1190,81 @@ class InventoryOverview:
                 )
         else:
             allowed_text = _("gui", "inventory", "all_channels")
-        ttk.Label(
-            campaign_frame,
-            text=f"{_('gui', 'inventory', 'allowed_channels')}\n{allowed_text}",
-            takefocus=False,
-        ).grid(column=1, row=4, sticky="nw", padx=4)
+        frame_layout.addWidget(
+            QLabel(
+                f"{_('gui', 'inventory', 'allowed_channels')}\n{allowed_text}", campaign_frame
+            ),
+            4, 1, top_left,
+        )
         # Image
-        campaign_image = await self._cache.get(campaign.image_url, size=(108, 144))
-        ttk.Label(campaign_frame, image=campaign_image).grid(column=0, row=1, rowspan=4)
+        image_label = QLabel(campaign_frame)
+        image_label.setFixedSize(108, 144)
+        frame_layout.addWidget(image_label, 1, 0, 4, 1, Qt.AlignmentFlag.AlignTop)
         # Drops separator
-        ttk.Separator(
-            campaign_frame, orient="vertical", takefocus=False
-        ).grid(column=2, row=0, rowspan=5, sticky="ns")
+        separator = QFrame(campaign_frame)
+        separator.setFrameShape(QFrame.Shape.VLine)
+        separator.setFrameShadow(QFrame.Shadow.Sunken)
+        frame_layout.addWidget(separator, 0, 2, 5, 1)
         # Drops display
-        drops_row = ttk.Frame(campaign_frame)
-        drops_row.grid(column=3, row=0, rowspan=5, sticky="nsew", padx=4)
-        drops_row.rowconfigure(0, weight=1)
-        for i, drop in enumerate(campaign.drops):
-            drop_frame = ttk.Frame(drops_row, relief="ridge", borderwidth=1, padding=5)
-            drop_frame.grid(column=i, row=0, padx=4)
-            benefits_frame = ttk.Frame(drop_frame)
-            benefits_frame.grid(column=0, row=0)
-            benefit_images: list[PhotoImage] = await asyncio.gather(
-                *(self._cache.get(benefit.image_url, (80, 80)) for benefit in drop.benefits)
-            )
-            for i, benefit, image in zip(range(len(drop.benefits)), drop.benefits, benefit_images):
-                ttk.Label(
-                    benefits_frame,
-                    text=benefit.name,
-                    image=image,
-                    compound="bottom",
-                ).grid(column=i, row=0, padx=5)
-            self._drops[drop.id] = label = ttk.Label(drop_frame, justify=tk.CENTER)
+        drops_row = QHBoxLayout()
+        drops_row.setSpacing(8)
+        frame_layout.addLayout(drops_row, 0, 3, 5, 1)
+        drop_labels: list[tuple[TimedDrop, QLabel]] = []
+        benefit_labels: list[tuple[URLType, QLabel]] = []
+        for drop in campaign.drops:
+            drop_frame = QFrame(campaign_frame)
+            drop_frame.setFrameShape(QFrame.Shape.StyledPanel)
+            drop_layout = QVBoxLayout(drop_frame)
+            drop_layout.setContentsMargins(5, 5, 5, 5)
+            benefits_row = QHBoxLayout()
+            benefits_row.setSpacing(10)
+            drop_layout.addLayout(benefits_row)
+            for benefit in drop.benefits:
+                benefit_layout = QVBoxLayout()
+                benefit_image = QLabel(drop_frame)
+                benefit_image.setFixedSize(80, 80)
+                benefit_layout.addWidget(benefit_image, 0, Qt.AlignmentFlag.AlignHCenter)
+                benefit_name = QLabel(benefit.name, drop_frame)
+                benefit_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                benefit_layout.addWidget(benefit_name, 0, Qt.AlignmentFlag.AlignHCenter)
+                benefits_row.addLayout(benefit_layout)
+                benefit_labels.append((benefit.image_url, benefit_image))
+            self._drops[drop.id] = label = QLabel(drop_frame)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            drop_layout.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
+            drop_layout.addStretch(1)
+            drop_labels.append((drop, label))
+            drops_row.addWidget(drop_frame, 0, Qt.AlignmentFlag.AlignTop)
+        drops_row.addStretch(1)
+        for drop, label in drop_labels:
             self.update_progress(drop, label)
-            label.grid(column=0, row=1)
-        if self._manager.tabs.current_tab() == 1:
-            self._update_visibility(campaign)
-            self._canvas_update()
+        self._update_visibility(campaign)
+        # Images
+        campaign_image = await self._cache.get(campaign.image_url, size=(108, 144))
+        benefit_images: list[QPixmap] = await asyncio.gather(
+            *(self._cache.get(url, (80, 80)) for url, _label in benefit_labels)
+        )
+        image_label.setPixmap(campaign_image)
+        for (_url, benefit_image), pixmap in zip(benefit_labels, benefit_images):
+            benefit_image.setPixmap(pixmap)
 
     def clear(self) -> None:
-        for child in self._main_frame.winfo_children():
-            child.destroy()
+        for campaign_display in self._campaigns.values():
+            frame = campaign_display["frame"]
+            frame.hide()
+            self._main_layout.removeWidget(frame)
+            frame.deleteLater()
         self._drops.clear()
         self._campaigns.clear()
 
-    def update_progress(self, drop: TimedDrop, label: ttk.Label) -> None:
+    def update_progress(self, drop: TimedDrop, label: QLabel) -> None:
         progress_text: str
-        progress_color: str = ''
+        progress_tone: str | None = None
         if drop.is_claimed:
-            progress_color = "green"
+            progress_tone = "green"
             progress_text = _("gui", "inventory", "status", "claimed")
         elif drop.can_claim:
-            progress_color = "goldenrod"
+            progress_tone = "yellow"
             progress_text = _("gui", "inventory", "status", "ready_to_claim")
         elif drop.current_minutes or drop.can_earn():
             progress_text = _("gui", "inventory", "percent_progress").format(
@@ -1536,7 +1294,8 @@ class InventoryOverview:
                 progress_text += '\n' + _("gui", "inventory", "ends").format(
                     time=drop.ends_at.astimezone().replace(microsecond=0, tzinfo=None)
                 )
-        label.config(text=progress_text, foreground=progress_color)
+        label.setText(progress_text)
+        set_tone(label, progress_tone)
 
     def update_drop(self, drop: TimedDrop) -> None:
         label = self._drops.get(drop.id)
@@ -1548,8 +1307,12 @@ class InventoryOverview:
 def proxy_validate(entry: PlaceholderEntry, settings: Settings) -> bool:
     raw_url = entry.get().strip()
     entry.replace(raw_url)
-    url = URL(raw_url)
-    valid = url.host is not None and url.port is not None
+    try:
+        url = URL(raw_url)
+        valid = url.host is not None and url.port is not None
+    except ValueError:
+        # yarl raises this for malformed URLs, like a non-numeric port
+        valid = False
     if not valid:
         entry.clear()
         url = URL()
@@ -1557,16 +1320,15 @@ def proxy_validate(entry: PlaceholderEntry, settings: Settings) -> bool:
     return valid
 
 
-class _SettingsVars(TypedDict):
-    tray: IntVar
-    proxy: StringVar
-    autostart: IntVar
-    dark_mode: IntVar
-    language: StringVar
-    priority_mode: StringVar
-    tray_notifications: IntVar
-    enable_badges_emotes: IntVar
-    available_drops_check: IntVar
+class _SettingsWidgets(TypedDict):
+    tray: QCheckBox
+    autostart: QCheckBox
+    dark_mode: QCheckBox
+    language: SelectCombobox
+    priority_mode: SelectCombobox
+    tray_notifications: QCheckBox
+    enable_badges_emotes: QCheckBox
+    available_drops_check: QCheckBox
 
 
 class SettingsPanel:
@@ -1585,272 +1347,267 @@ class SettingsPanel:
             ),
         }
 
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
+    def __init__(self, manager: GUIManager, master: QWidget):
         self._manager = manager
         self._settings: Settings = manager._twitch.settings
         priority_mode = self._settings.priority_mode
         if priority_mode not in self.PRIORITY_MODES:
             priority_mode = PriorityMode.PRIORITY_ONLY
             self._settings.priority_mode = priority_mode
-        self._vars: _SettingsVars = {
-            "autostart": IntVar(master, 0),
-            "language": StringVar(master, _.current),
-            "proxy": StringVar(master, str(self._settings.proxy)),
-            "tray": IntVar(master, self._settings.autostart_tray),
-            "dark_mode": IntVar(master, int(self._settings.dark_mode)),
-            "priority_mode": StringVar(master, self.PRIORITY_MODES[priority_mode]),
-            "tray_notifications": IntVar(master, self._settings.tray_notifications),
-            "enable_badges_emotes": IntVar(
-                master, int(self._settings.enable_badges_emotes)
-            ),
-            "available_drops_check": IntVar(
-                master, int(self._settings.available_drops_check)
-            ),
-        }
         self._game_names: set[str] = set()
-        master.rowconfigure(0, weight=1)
-        master.columnconfigure(0, weight=1)
-        # use a frame to center the content within the tab
-        center_frame = ttk.Frame(master)
-        center_frame.grid(column=0, row=0)
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        center = Qt.AlignmentFlag.AlignCenter
+        # use a widget to center the content within the tab
+        outer_layout = QGridLayout(master)
+        outer_layout.setRowStretch(0, 1)
+        outer_layout.setRowStretch(2, 1)
+        outer_layout.setColumnStretch(0, 1)
+        outer_layout.setColumnStretch(2, 1)
+        center_frame = QWidget(master)
+        outer_layout.addWidget(center_frame, 1, 1)
+        center_layout = QGridLayout(center_frame)
+        center_layout.setContentsMargins(0, 0, 0, 0)
 
         # General section
-        general_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "general", "name")
+        general_frame, general_layout = group_box(
+            center_frame, _("gui", "settings", "general", "name")
         )
-        general_frame.grid(column=0, row=0, sticky="nsew")
-        # use another frame to center the options within the section
-        # NOTE: this can be adjusted or removed later on if more options were to be added
-        general_frame.rowconfigure(0, weight=1)
-        general_frame.columnconfigure(0, weight=1)
-        general_center = ttk.Frame(general_frame)
-        general_center.grid(column=0, row=0)
+        center_layout.addWidget(general_frame, 0, 0)
 
-        # language frame
-        language_frame = ttk.Frame(general_center)
-        language_frame.grid(column=0, row=0)
-        ttk.Label(language_frame, text="Language 🌐 (requires restart): ").grid(column=0, row=0)
-        SelectCombobox(
-            language_frame,
+        # language row
+        language_layout = QHBoxLayout()
+        general_layout.addLayout(language_layout, 0, 0, center)
+        language_layout.addWidget(QLabel("Language 🌐 (requires restart): ", general_frame))
+        language = SelectCombobox(
+            general_frame,
             values=list(_.languages),
-            textvariable=self._vars["language"],
-            command=lambda e: setattr(self._settings, "language", self._vars["language"].get()),
-        ).grid(column=1, row=0)
+            current=_.current,
+            command=lambda value: setattr(self._settings, "language", value),
+        )
+        language_layout.addWidget(language)
 
-        # checkboxes frame
-        checkboxes_frame = ttk.Frame(general_center)
-        checkboxes_frame.grid(column=0, row=1)
-        ttk.Label(
-            checkboxes_frame, text=_("gui", "settings", "general", "autostart")
-        ).grid(column=0, row=(irow := 0), sticky="e")
-        ttk.Checkbutton(
-            checkboxes_frame, variable=self._vars["autostart"], command=self.update_autostart
-        ).grid(column=1, row=irow, sticky="w")
-        self._vars["autostart"].set(self._query_autostart())
+        # checkboxes
+        checkboxes_layout = QGridLayout()
+        general_layout.addLayout(checkboxes_layout, 1, 0, center)
+
+        def add_checkbox(
+            grid: QGridLayout,
+            parent: QWidget,
+            text: str,
+            checked: bool,
+            command: abc.Callable[[], Any],
+        ) -> QCheckBox:
+            row = grid.rowCount()
+            grid.addWidget(QLabel(text, parent), row, 0, right)
+            checkbox = QCheckBox(parent)
+            checkbox.setChecked(checked)
+            # NOTE: 'clicked' fires only for user interactions, not for setChecked calls
+            checkbox.clicked.connect(lambda: command())
+            grid.addWidget(checkbox, row, 1, left)
+            return checkbox
+
+        autostart = add_checkbox(
+            checkboxes_layout,
+            general_frame,
+            _("gui", "settings", "general", "autostart"),
+            False,
+            self.update_autostart,
+        )
+        # NOTE: On macOS, the tray options aren't shown, but still hold their values
+        tray = QCheckBox()
+        tray.setChecked(bool(self._settings.autostart_tray))
+        tray_notifications = QCheckBox()
+        tray_notifications.setChecked(bool(self._settings.tray_notifications))
         if sys.platform != "darwin":
-            ttk.Label(
-                checkboxes_frame, text=_("gui", "settings", "general", "tray")
-            ).grid(column=0, row=(irow := irow + 1), sticky="e")
-            ttk.Checkbutton(
-                checkboxes_frame, variable=self._vars["tray"], command=self.update_autostart
-            ).grid(column=1, row=irow, sticky="w")
-            ttk.Label(
-                checkboxes_frame, text=_("gui", "settings", "general", "tray_notifications")
-            ).grid(column=0, row=(irow := irow + 1), sticky="e")
-            ttk.Checkbutton(
-                checkboxes_frame,
-                variable=self._vars["tray_notifications"],
-                command=lambda: setattr(
+            tray = add_checkbox(
+                checkboxes_layout,
+                general_frame,
+                _("gui", "settings", "general", "tray"),
+                bool(self._settings.autostart_tray),
+                self.update_autostart,
+            )
+            tray_notifications = add_checkbox(
+                checkboxes_layout,
+                general_frame,
+                _("gui", "settings", "general", "tray_notifications"),
+                bool(self._settings.tray_notifications),
+                lambda: setattr(
                     self._settings,
                     "tray_notifications",
-                    bool(self._vars["tray_notifications"].get()),
+                    self._widgets["tray_notifications"].isChecked(),
                 ),
-            ).grid(column=1, row=irow, sticky="w")
-        ttk.Label(
-            checkboxes_frame, text=_("gui", "settings", "general", "dark_mode")
-        ).grid(column=0, row=(irow := irow + 1), sticky="e")
-        ttk.Checkbutton(
-            checkboxes_frame,
-            variable=self._vars["dark_mode"],
-            command=self.update_dark_mode,
-        ).grid(column=1, row=irow, sticky="w")
-        ttk.Label(
-            checkboxes_frame, text=_("gui", "settings", "general", "priority_mode")
-        ).grid(column=0, row=(irow := irow + 1), sticky="e")
-        SelectCombobox(
-            checkboxes_frame,
-            command=self.priority_mode,
-            textvariable=self._vars["priority_mode"],
+            )
+        dark_mode = add_checkbox(
+            checkboxes_layout,
+            general_frame,
+            _("gui", "settings", "general", "dark_mode"),
+            bool(self._settings.dark_mode),
+            self.update_dark_mode,
+        )
+        row = checkboxes_layout.rowCount()
+        checkboxes_layout.addWidget(
+            QLabel(_("gui", "settings", "general", "priority_mode"), general_frame), row, 0, right
+        )
+        priority_mode_box = SelectCombobox(
+            general_frame,
             values=list(self.PRIORITY_MODES.values()),
-        ).grid(column=1, row=irow, sticky="w")
+            current=self.PRIORITY_MODES[priority_mode],
+            command=self.priority_mode,
+        )
+        checkboxes_layout.addWidget(priority_mode_box, row, 1, left)
+        self._widgets: _SettingsWidgets = {
+            "tray": tray,
+            "language": language,
+            "autostart": autostart,
+            "dark_mode": dark_mode,
+            "priority_mode": priority_mode_box,
+            "tray_notifications": tray_notifications,
+            # filled below
+            "enable_badges_emotes": QCheckBox(),
+            "available_drops_check": QCheckBox(),
+        }
+        autostart.setChecked(self._query_autostart())
 
-        # proxy frame
-        proxy_frame = ttk.Frame(general_center)
-        proxy_frame.grid(column=0, row=2)
-        ttk.Label(proxy_frame, text=_("gui", "settings", "general", "proxy")).grid(column=0, row=0)
+        # proxy
+        proxy_layout = QVBoxLayout()
+        general_layout.addLayout(proxy_layout, 2, 0, center)
+        proxy_layout.addWidget(
+            QLabel(_("gui", "settings", "general", "proxy"), general_frame), 0, center
+        )
         self._proxy = PlaceholderEntry(
-            proxy_frame,
+            general_frame,
             width=37,
-            validate="focusout",
             prefill="http://",
-            textvariable=self._vars["proxy"],
+            text=str(self._settings.proxy),
             placeholder="http://username:password@address:port",
         )
-        self._proxy.config(validatecommand=partial(proxy_validate, self._proxy, self._settings))
-        self._proxy.grid(column=0, row=1)
+        self._proxy.editingFinished.connect(
+            partial(proxy_validate, self._proxy, self._settings)
+        )
+        proxy_layout.addWidget(self._proxy)
 
         # Advanced section
-        advanced_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "advanced", "name")
+        advanced_frame, advanced_layout = group_box(
+            center_frame, _("gui", "settings", "advanced", "name")
         )
-        advanced_frame.grid(column=0, row=1, sticky="nsew")
-        advanced_frame.columnconfigure(0, weight=1)
-        advanced_frame.rowconfigure(0, weight=1)
-        advanced_center = ttk.Frame(advanced_frame)
-        advanced_center.grid(column=0, row=0)
+        center_layout.addWidget(advanced_frame, 1, 0)
+        advanced_center = QGridLayout()
+        advanced_layout.addLayout(advanced_center, 0, 0, center)
 
         # Warning message
-        ttk.Label(
-            advanced_center, text=_("gui", "settings", "advanced", "warning"), foreground="red"
-        ).grid(column=0, row=(irow := 0), columnspan=2)
-        ttk.Label(
-            advanced_center,
-            text=_("gui", "settings", "advanced", "warning_text"),
-            foreground="goldenrod",
-        ).grid(column=0, row=(irow := irow + 1), columnspan=2)
+        warning = QLabel(_("gui", "settings", "advanced", "warning"), advanced_frame)
+        warning.setAlignment(center)
+        set_tone(warning, "red")
+        advanced_center.addWidget(warning, 0, 0, 1, 2, center)
+        warning_text = QLabel(_("gui", "settings", "advanced", "warning_text"), advanced_frame)
+        warning_text.setAlignment(center)
+        set_tone(warning_text, "yellow")
+        advanced_center.addWidget(warning_text, 1, 0, 1, 2, center)
         # Toggles for badges and emotes, and available drops check
-        ttk.Label(
-            advanced_center, text=_("gui", "settings", "advanced", "enable_badges_emotes")
-        ).grid(column=0, row=(irow := irow + 1), sticky="e")
-        ttk.Checkbutton(
+        self._widgets["enable_badges_emotes"] = add_checkbox(
             advanced_center,
-            variable=self._vars["enable_badges_emotes"],
-            command=lambda: setattr(
+            advanced_frame,
+            _("gui", "settings", "advanced", "enable_badges_emotes"),
+            bool(self._settings.enable_badges_emotes),
+            lambda: setattr(
                 self._settings,
                 "enable_badges_emotes",
-                bool(self._vars["enable_badges_emotes"].get()),
+                self._widgets["enable_badges_emotes"].isChecked(),
             ),
-        ).grid(column=1, row=irow, sticky="w")
-        ttk.Label(
-            advanced_center, text=_("gui", "settings", "advanced", "available_drops_check")
-        ).grid(column=0, row=(irow := irow + 1), sticky="e")
-        ttk.Checkbutton(
+        )
+        self._widgets["available_drops_check"] = add_checkbox(
             advanced_center,
-            variable=self._vars["available_drops_check"],
-            command=lambda: setattr(
+            advanced_frame,
+            _("gui", "settings", "advanced", "available_drops_check"),
+            bool(self._settings.available_drops_check),
+            lambda: setattr(
                 self._settings,
                 "available_drops_check",
-                bool(self._vars["available_drops_check"].get()),
+                self._widgets["available_drops_check"].isChecked(),
             ),
-        ).grid(column=1, row=irow, sticky="w")
+        )
+
+        def large_button(parent: QWidget, text: str, scale: float = 1.2) -> QPushButton:
+            button = QPushButton(text, parent)
+            font = button.font()
+            font.setPointSizeF(font.pointSizeF() * scale)
+            button.setFont(font)
+            button.setMinimumWidth(char_width(button, 2) + 8)
+            button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+            return button
 
         # Priority section
-        priority_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "priority")
+        priority_frame, priority_layout = group_box(
+            center_frame, _("gui", "settings", "priority")
         )
-        priority_frame.grid(column=1, row=0, rowspan=2, sticky="nsew")
+        center_layout.addWidget(priority_frame, 0, 1, 2, 1)
         self._priority_entry = PlaceholderCombobox(
             priority_frame, placeholder=_("gui", "settings", "game_name"), width=30
         )
-        self._priority_entry.grid(column=0, row=0, sticky="ew")
-        priority_frame.columnconfigure(0, weight=1)
-        ttk.Button(
-            priority_frame, text="➕", command=self.priority_add, width=3, style="Large.TButton"
-        ).grid(column=1, row=0, sticky="nsew")
-        self._priority_list = PaddedListbox(
-            priority_frame,
-            height=12,
-            padding=(1, 0),
-            activestyle="none",
-            selectmode="single",
-            highlightthickness=0,
-            exportselection=False,
-        )
-        self._priority_list.grid(column=0, row=1, rowspan=5, sticky="nsew")
-        self._priority_list.insert("end", *self._settings.priority)
+        priority_layout.addWidget(self._priority_entry, 0, 0)
+        priority_layout.setColumnStretch(0, 1)
+        add_button = large_button(priority_frame, "➕")
+        add_button.clicked.connect(lambda: self.priority_add())
+        priority_layout.addWidget(add_button, 0, 1)
+        self._priority_list = QListWidget(priority_frame)
+        self._priority_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._priority_list.addItems(self._settings.priority)
+        priority_layout.addWidget(self._priority_list, 1, 0, 5, 1)
         weight_scale: int = 5
-        ttk.Button(  # Move to top
-            priority_frame,
-            width=2,
-            text="⇈",
-            style="Arrow.TButton",
-            command=partial(self.priority_move, MAX_INT),
-        ).grid(column=1, row=1, sticky="nsew")
-        priority_frame.rowconfigure(1, weight=1)
-        ttk.Button(  # Move up
-            priority_frame,
-            width=2,
-            text="↑",
-            style="Arrow.TButton",
-            command=partial(self.priority_move, 1),
-        ).grid(column=1, row=2, sticky="nsew")
-        priority_frame.rowconfigure(2, weight=weight_scale)
-        ttk.Button(  # Move down
-            priority_frame,
-            width=2,
-            text="↓",
-            style="Arrow.TButton",
-            command=partial(self.priority_move, -1),
-        ).grid(column=1, row=3, sticky="nsew")
-        priority_frame.rowconfigure(3, weight=weight_scale)
-        ttk.Button(  # Move to bottom
-            priority_frame,
-            width=2,
-            text="⇊",
-            style="Arrow.TButton",
-            command=partial(self.priority_move, -MAX_INT),
-        ).grid(column=1, row=4, sticky="nsew")
-        priority_frame.rowconfigure(4, weight=1)
-        ttk.Button(
-            priority_frame, text="❌", command=self.priority_delete, width=3, style="Large.TButton"
-        ).grid(column=1, row=5, sticky="nsew")
-        priority_frame.rowconfigure(5, weight=1)
+        moves: list[tuple[str, int, int]] = [
+            ("⇈", MAX_INT, 1),  # Move to top
+            ("↑", 1, weight_scale),  # Move up
+            ("↓", -1, weight_scale),  # Move down
+            ("⇊", -MAX_INT, 1),  # Move to bottom
+        ]
+        for irow, (text, amount, weight) in enumerate(moves, start=1):
+            move_button = large_button(priority_frame, text, 1.6)
+            move_button.clicked.connect(partial(lambda amount: self.priority_move(amount), amount))
+            priority_layout.addWidget(move_button, irow, 1)
+            priority_layout.setRowStretch(irow, weight)
+        delete_button = large_button(priority_frame, "❌")
+        delete_button.clicked.connect(lambda: self.priority_delete())
+        priority_layout.addWidget(delete_button, 5, 1)
+        priority_layout.setRowStretch(5, 1)
 
         # Exclude section
-        exclude_frame = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "settings", "exclude")
-        )
-        exclude_frame.grid(column=2, row=0, rowspan=2, sticky="nsew")
+        exclude_frame, exclude_layout = group_box(center_frame, _("gui", "settings", "exclude"))
+        center_layout.addWidget(exclude_frame, 0, 2, 2, 1)
         self._exclude_entry = PlaceholderCombobox(
             exclude_frame, placeholder=_("gui", "settings", "game_name"), width=26
         )
-        self._exclude_entry.grid(column=0, row=0, sticky="ew")
-        ttk.Button(
-            exclude_frame, text="➕", command=self.exclude_add, width=3, style="Large.TButton"
-        ).grid(column=1, row=0)
-        self._exclude_list = PaddedListbox(
-            exclude_frame,
-            height=12,
-            padding=(1, 0),
-            activestyle="none",
-            selectmode="single",
-            highlightthickness=0,
-            exportselection=False,
-        )
-        self._exclude_list.grid(column=0, row=1, columnspan=2, sticky="nsew")
-        exclude_frame.rowconfigure(1, weight=1)
+        exclude_layout.addWidget(self._exclude_entry, 0, 0)
+        exclude_layout.setColumnStretch(0, 1)
+        add_button = large_button(exclude_frame, "➕")
+        add_button.clicked.connect(lambda: self.exclude_add())
+        exclude_layout.addWidget(add_button, 0, 1)
+        self._exclude_list = QListWidget(exclude_frame)
+        self._exclude_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        exclude_layout.addWidget(self._exclude_list, 1, 0, 1, 2)
+        exclude_layout.setRowStretch(1, 1)
         # insert them alphabetically
-        self._exclude_list.insert("end", *sorted(self._settings.exclude))
-        ttk.Button(
-            exclude_frame, text="❌", command=self.exclude_delete, width=3, style="Large.TButton"
-        ).grid(column=0, row=2, columnspan=2, sticky="nsew")
+        self._exclude_list.addItems(sorted(self._settings.exclude))
+        delete_button = large_button(exclude_frame, "❌")
+        delete_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        delete_button.clicked.connect(lambda: self.exclude_delete())
+        exclude_layout.addWidget(delete_button, 2, 0, 1, 2)
 
         # Reload button
-        reload_frame = ttk.Frame(center_frame)
-        reload_frame.grid(column=0, row=2, columnspan=3, pady=4)
-        ttk.Label(reload_frame, text=_("gui", "settings", "reload_text")).grid(column=0, row=0)
-        ttk.Button(
-            reload_frame,
-            text=_("gui", "settings", "reload"),
-            command=self._manager._twitch.state_change(State.INVENTORY_FETCH),
-        ).grid(column=1, row=0)
+        reload_layout = QHBoxLayout()
+        center_layout.addLayout(reload_layout, 2, 0, 1, 3, center)
+        reload_layout.addWidget(QLabel(_("gui", "settings", "reload_text"), center_frame))
+        reload_button = QPushButton(_("gui", "settings", "reload"), center_frame)
+        reload_state = self._manager._twitch.state_change(State.INVENTORY_FETCH)
+        reload_button.clicked.connect(lambda: reload_state())
+        reload_layout.addWidget(reload_button)
 
     def clear_selection(self) -> None:
-        self._priority_list.selection_clear(0, "end")
-        self._exclude_list.selection_clear(0, "end")
+        self._priority_list.clearSelection()
+        self._exclude_list.clearSelection()
 
     def update_dark_mode(self) -> None:
-        self._settings.dark_mode = bool(self._vars["dark_mode"].get())
+        self._settings.dark_mode = self._widgets["dark_mode"].isChecked()
         self._manager.apply_theme(self._settings.dark_mode)
 
     def _get_self_path(self) -> str:
@@ -1865,7 +1622,7 @@ class SettingsPanel:
                 if lvl_idx > 0:
                     flags.append(f"-{'v' * lvl_idx}")
                 break
-        if self._vars["tray"].get():
+        if self._widgets["tray"].isChecked():
             flags.append("--tray")
         if not IS_PACKAGED:
             # non-packaged autostart has to be done through the venv path pythonw
@@ -1910,10 +1667,11 @@ class SettingsPanel:
                 return False
             with plist_file.open('r', encoding="utf8") as file:
                 return str(SELF_PATH.resolve()) in file.read()
+        return False
 
     def update_autostart(self) -> None:
-        enabled = bool(self._vars["autostart"].get())
-        self._settings.autostart_tray = bool(self._vars["tray"].get())
+        enabled = self._widgets["autostart"].isChecked()
+        self._settings.autostart_tray = self._widgets["tray"].isChecked()
         if sys.platform == "win32":
             if enabled:
                 with RegistryKey(self.AUTOSTART_KEY) as key:
@@ -1933,10 +1691,12 @@ class SettingsPanel:
                     [Desktop Entry]
                     Type=Application
                     Name=Twitch Drops Miner
-                    Description=Mine timed drops on Twitch
+                    Comment=Mine timed drops on Twitch
                     Exec=sh -c '{self._get_autostart_path()}'
                     """
                 )
+                # the autostart folder doesn't have to exist yet
+                autostart_file.parent.mkdir(parents=True, exist_ok=True)
                 with autostart_file.open('w', encoding="utf8") as file:
                     file.write(file_contents)
             else:
@@ -1958,13 +1718,11 @@ class SettingsPanel:
                 plist_file.unlink(missing_ok=True)
 
     def update_excluded_choices(self) -> None:
-        self._exclude_entry.config(
-            values=sorted(self._game_names.difference(self._settings.exclude))
-        )
+        self._exclude_entry.set_values(sorted(self._game_names.difference(self._settings.exclude)))
 
     def update_priority_choices(self) -> None:
-        self._priority_entry.config(
-            values=sorted(self._game_names.difference(self._settings.priority))
+        self._priority_entry.set_values(
+            sorted(self._game_names.difference(self._settings.priority))
         )
 
     def set_games(self, games: set[Game]) -> None:
@@ -1972,37 +1730,43 @@ class SettingsPanel:
         self.update_excluded_choices()
         self.update_priority_choices()
 
+    @staticmethod
+    def _select_only(listbox: QListWidget, idx: int) -> None:
+        listbox.clearSelection()
+        listbox.setCurrentRow(idx)
+        if (item := listbox.item(idx)) is not None:
+            listbox.scrollToItem(item)
+
     def priority_add(self) -> None:
         game_name: str = self._priority_entry.get()
         if not game_name:
             # prevent adding empty strings
             return
-        self._priority_entry.clear()
+        self._priority_entry.clear_text()
         # add it preventing duplicates
         try:
             existing_idx: int = self._settings.priority.index(game_name)
         except ValueError:
             # not there, add it
-            self._priority_list.insert("end", game_name)
-            self._priority_list.see("end")
+            self._priority_list.addItem(game_name)
+            self._priority_list.scrollToBottom()
             self._settings.priority.append(game_name)
             self._settings.alter()
             self.update_priority_choices()
         else:
-            # already there, set the selection on it
-            self._priority_list.selection_set(existing_idx)
-            self._priority_list.see(existing_idx)
+            # already there, select only this item
+            self._select_only(self._priority_list, existing_idx)
 
     def _priority_idx(self) -> int | None:
-        selection: tuple[int, ...] = self._priority_list.curselection()
+        selection = self._priority_list.selectedIndexes()
         if not selection:
             return None
-        return selection[0]
+        return selection[0].row()
 
     def priority_move(self, amount: int) -> None:
         # amount > 0 = up, amount < 0 = down
         idx: int | None = self._priority_idx()
-        max_idx: int = self._priority_list.size() - 1
+        max_idx: int = self._priority_list.count() - 1
         if (
             idx is None
             or amount == 0
@@ -2016,72 +1780,78 @@ class SettingsPanel:
         elif insert_idx >= max_idx:
             insert_idx = max_idx
 
-        item: str = self._priority_list.get(idx)
-        self._priority_list.delete(idx)
-        self._priority_list.insert(insert_idx, item)
+        item = self._priority_list.takeItem(idx)
+        assert item is not None
+        self._priority_list.insertItem(insert_idx, item)
         # reselect the item and scroll the list if needed
-        self._priority_list.selection_set(insert_idx)
-        self._priority_list.see(insert_idx)
+        self._select_only(self._priority_list, insert_idx)
         # update the underlying settings list too
-        self._settings.priority.pop(idx)
-        self._settings.priority.insert(insert_idx, item)
+        game_name = self._settings.priority.pop(idx)
+        self._settings.priority.insert(insert_idx, game_name)
         self._settings.alter()
 
     def priority_delete(self) -> None:
         idx: int | None = self._priority_idx()
         if idx is None:
             return
-        self._priority_list.delete(idx)
+        self._priority_list.takeItem(idx)
         del self._settings.priority[idx]
         self._settings.alter()
         self.update_priority_choices()
 
-    def priority_mode(self, event: tk.Event[ttk.Combobox]) -> None:
-        mode_name: str = self._vars["priority_mode"].get()
+    def priority_mode(self, mode_name: str) -> None:
         for value, name in self.PRIORITY_MODES.items():
             if mode_name == name:
                 self._settings.priority_mode = value
                 break
+
+    def _exclude_items(self) -> list[str]:
+        return [
+            item.text()
+            for i in range(self._exclude_list.count())
+            if (item := self._exclude_list.item(i)) is not None
+        ]
 
     def exclude_add(self) -> None:
         game_name: str = self._exclude_entry.get()
         if not game_name:
             # prevent adding empty strings
             return
-        self._exclude_entry.clear()
+        self._exclude_entry.clear_text()
         if game_name not in self._settings.exclude:
             self._settings.exclude.add(game_name)
             self._settings.alter()
             self.update_excluded_choices()
             # insert it alphabetically
-            for i, item in enumerate(self._exclude_list.get(0, "end")):
+            for i, item in enumerate(self._exclude_items()):
                 if game_name < item:
-                    self._exclude_list.insert(i, game_name)
-                    self._exclude_list.see(i)
+                    self._exclude_list.insertItem(i, game_name)
+                    if (list_item := self._exclude_list.item(i)) is not None:
+                        self._exclude_list.scrollToItem(list_item)
                     break
             else:
-                self._exclude_list.insert("end", game_name)
-                self._exclude_list.see("end")
+                self._exclude_list.addItem(game_name)
+                self._exclude_list.scrollToBottom()
         else:
-            # it was already there, select it
-            for i, item in enumerate(self._exclude_list.get(0, "end")):
-                if item == game_name:
-                    existing_idx = i
-                    break
-            else:
+            # it was already there, select only this item
+            try:
+                existing_idx = self._exclude_items().index(game_name)
+            except ValueError:
                 # something went horribly wrong and it's not there after all - just return
                 return
-            self._exclude_list.selection_set(existing_idx)
-            self._exclude_list.see(existing_idx)
+            self._select_only(self._exclude_list, existing_idx)
 
     def exclude_delete(self) -> None:
-        selection: tuple[int, ...] = self._exclude_list.curselection()
+        selection = self._exclude_list.selectedIndexes()
         if not selection:
             return None
-        idx: int = selection[0]
-        item: str = self._exclude_list.get(idx)
+        idx: int = selection[0].row()
+        list_item = self._exclude_list.item(idx)
+        if list_item is None:
+            return None
+        item: str = list_item.text()
         if item in self._settings.exclude:
-            self._exclude_list.delete(idx)
+            self._exclude_list.takeItem(idx)
             self._settings.exclude.discard(item)
             self._settings.alter()
             self.update_excluded_choices()
@@ -2090,94 +1860,108 @@ class SettingsPanel:
 class HelpTab:
     WIDTH = 800
 
-    def __init__(self, manager: GUIManager, master: ttk.Widget):
+    def __init__(self, manager: GUIManager, master: QWidget):
         self._twitch = manager._twitch
-        master.rowconfigure(0, weight=1)
-        master.columnconfigure(0, weight=1)
-        # use a frame to center the content within the tab
-        center_frame = ttk.Frame(master)
-        center_frame.grid(column=0, row=0)
-        # use a frame for the bottom row specifically
-        bottom_frame = ttk.Frame(master)
-        bottom_frame.grid(column=0, row=1, sticky="nsew")
-        irow = 0
+        outer_layout = QGridLayout(master)
+        outer_layout.setRowStretch(0, 1)
+        outer_layout.setRowStretch(2, 1)
+        outer_layout.setColumnStretch(0, 1)
+        outer_layout.setColumnStretch(2, 1)
+        # use a widget to center the content within the tab
+        center_frame = QWidget(master)
+        center_frame.setMaximumWidth(self.WIDTH + 40)
+        outer_layout.addWidget(center_frame, 1, 1)
+        center_layout = QVBoxLayout(center_frame)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
+        top_left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+
+        def wrapped(parent: QWidget, text: str) -> QLabel:
+            label = QLabel(text, parent)
+            label.setWordWrap(True)
+            label.setMaximumWidth(self.WIDTH)
+            return label
+
         # About
-        about = ttk.LabelFrame(center_frame, padding=(4, 0, 4, 4), text="About")
-        about.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
-        about.columnconfigure(2, weight=1)
+        about, about_layout = group_box(center_frame, "About")
+        center_layout.addWidget(about)
+        about_layout.setColumnStretch(1, 1)
         # About - created by
-        ttk.Label(
-            about, text="Application created by: ", anchor="e"
-        ).grid(column=0, row=0, sticky="nsew")
-        LinkLabel(
-            about, link="https://github.com/DevilXD", text="DevilXD"
-        ).grid(column=1, row=0, sticky="nsew")
+        about_layout.addWidget(QLabel("Application created by: ", about), 0, 0, right)
+        about_layout.addWidget(
+            LinkLabel(about, link="https://github.com/DevilXD", text="DevilXD"), 0, 1, top_left
+        )
         # About - repo link
-        ttk.Label(about, text="Repository: ", anchor="e").grid(column=0, row=1, sticky="nsew")
-        LinkLabel(
-            about,
-            link="https://github.com/DevilXD/TwitchDropsMiner",
-            text="https://github.com/DevilXD/TwitchDropsMiner",
-        ).grid(column=1, row=1, sticky="nsew")
+        about_layout.addWidget(QLabel("Repository: ", about), 1, 0, right)
+        about_layout.addWidget(
+            LinkLabel(
+                about,
+                link="https://github.com/DevilXD/TwitchDropsMiner",
+                text="https://github.com/DevilXD/TwitchDropsMiner",
+            ),
+            1, 1, top_left,
+        )
         # About - donate
-        ttk.Separator(
-            about, orient="horizontal"
-        ).grid(column=0, row=2, columnspan=3, sticky="nsew")
-        ttk.Label(about, text="Donate: ", anchor="e").grid(column=0, row=3, sticky="nsew")
-        LinkLabel(
+        separator = QFrame(about)
+        separator.setFrameShape(QFrame.Shape.HLine)
+        separator.setFrameShadow(QFrame.Shadow.Sunken)
+        about_layout.addWidget(separator, 2, 0, 1, 2)
+        about_layout.addWidget(QLabel("Donate: ", about), 3, 0, right)
+        donate = LinkLabel(
             about,
             link="https://www.buymeacoffee.com/DevilXD",
             text=(
                 "If you like the application and found it useful, "
                 "please consider donating a small amount of money to support me. Thank you!"
             ),
-            wraplength=self.WIDTH,
-        ).grid(column=1, row=3, sticky="nsew")
+        )
+        donate.setWordWrap(True)
+        about_layout.addWidget(donate, 3, 1)
         # Useful links
-        links = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "help", "links", "name")
+        links, links_layout = group_box(center_frame, _("gui", "help", "links", "name"))
+        center_layout.addWidget(links)
+        links_layout.addWidget(
+            LinkLabel(
+                links,
+                link="https://www.twitch.tv/drops/inventory",
+                text=_("gui", "help", "links", "inventory"),
+            ),
+            0, 0, top_left,
         )
-        links.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
-        LinkLabel(
-            links,
-            link="https://www.twitch.tv/drops/inventory",
-            text=_("gui", "help", "links", "inventory"),
-        ).grid(column=0, row=0, sticky="nsew")
-        LinkLabel(
-            links,
-            link="https://www.twitch.tv/drops/campaigns",
-            text=_("gui", "help", "links", "campaigns"),
-        ).grid(column=0, row=1, sticky="nsew")
+        links_layout.addWidget(
+            LinkLabel(
+                links,
+                link="https://www.twitch.tv/drops/campaigns",
+                text=_("gui", "help", "links", "campaigns"),
+            ),
+            1, 0, top_left,
+        )
         # How It Works
-        howitworks = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "help", "how_it_works")
+        howitworks, howitworks_layout = group_box(
+            center_frame, _("gui", "help", "how_it_works")
         )
-        howitworks.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
-        ttk.Label(
-            howitworks, text=_("gui", "help", "how_it_works_text"), wraplength=self.WIDTH
-        ).grid(sticky="nsew")
-        getstarted = ttk.LabelFrame(
-            center_frame, padding=(4, 0, 4, 4), text=_("gui", "help", "getting_started")
+        center_layout.addWidget(howitworks)
+        howitworks_layout.addWidget(wrapped(howitworks, _("gui", "help", "how_it_works_text")))
+        getstarted, getstarted_layout = group_box(
+            center_frame, _("gui", "help", "getting_started")
         )
-        getstarted.grid(column=0, row=(irow := irow + 1), sticky="nsew", padx=2)
-        ttk.Label(
-            getstarted, text=_("gui", "help", "getting_started_text"), wraplength=self.WIDTH
-        ).grid(sticky="nsew")
+        center_layout.addWidget(getstarted)
+        getstarted_layout.addWidget(
+            wrapped(getstarted, _("gui", "help", "getting_started_text"))
+        )
 
         # Invalidate button
-        invalidate_frame = ttk.Frame(bottom_frame)
-        bottom_frame.columnconfigure(0, weight=1)  # center within the column
-        invalidate_frame.grid(column=0, row=0, sticky="nse")
-        ttk.Label(
-            invalidate_frame, text=_("gui", "help", "invalidate", "text")
-        ).grid(column=0, row=0)
-        self._invalidate_button: ttk.Button = ttk.Button(
-            invalidate_frame,
-            text=_("gui", "help", "invalidate", "button"),
-            command=self.invalidate_token,
-            state="disabled",
-        )
-        self._invalidate_button.grid(column=1, row=0)
+        invalidate_layout = QHBoxLayout()
+        outer_layout.addLayout(invalidate_layout, 3, 0, 1, 3)
+        invalidate_layout.addStretch(1)
+        invalidate_layout.addWidget(QLabel(_("gui", "help", "invalidate", "text"), master))
+        self._invalidate_button = QPushButton(_("gui", "help", "invalidate", "button"), master)
+        self._invalidate_button.setEnabled(False)
+        self._invalidate_button.clicked.connect(lambda: self.invalidate_token())
+        invalidate_layout.addWidget(self._invalidate_button)
+
+    def set_invalidate_enabled(self, enabled: bool) -> None:
+        self._invalidate_button.setEnabled(enabled)
 
     def invalidate_token(self) -> None:
         # sync to async bridge
@@ -2205,163 +1989,126 @@ class HelpTab:
 ##########################################
 
 
+def dark_palette() -> QPalette:
+    bg = QColor("#1e1e1e")
+    fg = QColor("#e6e6e6")
+    muted = QColor("#7f7f7f")
+    surface = QColor("#252525")
+    fieldbg = QColor("#2b2b2b")
+    border = QColor("#3c3c3c")
+    roles = QPalette.ColorRole
+    palette = QPalette()
+    palette.setColor(roles.Window, bg)
+    palette.setColor(roles.WindowText, fg)
+    palette.setColor(roles.Base, surface)
+    palette.setColor(roles.AlternateBase, fieldbg)
+    palette.setColor(roles.ToolTipBase, fieldbg)
+    palette.setColor(roles.ToolTipText, fg)
+    palette.setColor(roles.PlaceholderText, QColor("#8c8c8c"))
+    palette.setColor(roles.Text, fg)
+    palette.setColor(roles.Button, fieldbg)
+    palette.setColor(roles.ButtonText, fg)
+    palette.setColor(roles.BrightText, QColor("#ff6b6b"))
+    palette.setColor(roles.Light, QColor("#4a4a4a"))
+    palette.setColor(roles.Midlight, border)
+    palette.setColor(roles.Mid, QColor("#333333"))
+    palette.setColor(roles.Dark, QColor("#151515"))
+    palette.setColor(roles.Shadow, QColor("#000000"))
+    palette.setColor(roles.Highlight, QColor("#2a62a8"))
+    palette.setColor(roles.HighlightedText, QColor("#ffffff"))
+    palette.setColor(roles.Link, QColor("#4ea3ff"))
+    palette.setColor(roles.LinkVisited, QColor("#b48eff"))
+    disabled = QPalette.ColorGroup.Disabled
+    for role in (roles.WindowText, roles.Text, roles.ButtonText, roles.HighlightedText):
+        palette.setColor(disabled, role, muted)
+    palette.setColor(disabled, roles.Base, bg)
+    palette.setColor(disabled, roles.Button, bg)
+    return palette
+
+
 class GUIManager:
+    POLL_INTERVAL = 0.05
+
     def __init__(self, twitch: Twitch):
         self._twitch: Twitch = twitch
         self._poll_task: asyncio.Task[NoReturn] | None = None
         self._close_requested = asyncio.Event()
-        self._root = root = Tk(className=WINDOW_TITLE)
-        # withdraw immediately to prevent the window from flashing
-        self._root.withdraw()
-        # root.resizable(False, True)
-        set_root_icon(root, resource_path("icons/pickaxe.ico"))
-        root.title(WINDOW_TITLE)  # window title
-        root.bind_all("<KeyPress-Escape>", self.unfocus)  # pressing ESC unfocuses selection
+        # NOTE: main.py creates the application early on, to show any startup errors
+        if (app := QApplication.instance()) is None:
+            app = QApplication([sys.argv[0]])
+        self._app: QApplication = cast(QApplication, app)
+        # the window can be hidden in the tray - don't let Qt decide when to quit
+        self._app.setQuitOnLastWindowClosed(False)
+        # remember the native look, to be able to restore it when leaving the dark mode
+        self._orig_style_name: str = self._app.style().name()
+        self._orig_palette: QPalette = QPalette(self._app.palette())
+        self._window = window = _MainWindow(self)
+        window.setWindowTitle(WINDOW_TITLE)
+        window.setWindowIcon(QIcon(str(resource_path("icons/pickaxe.ico"))))
+        # pressing ESC unfocuses selection
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), window).activated.connect(self.unfocus)
         # Image cache for displaying images
         self._cache = ImageCache(self)
 
-        # style adjustements
-        self._style = style = ttk.Style(root)
-        # theme
-        theme = ''
-        # theme = style.theme_names()[6]
-        # style.theme_use(theme)
-        # fix treeview's background color from tags not working (also see '_fixed_map')
-        style.map(
-            "Treeview",
-            foreground=self._fixed_map("foreground"),
-            background=self._fixed_map("background"),
-        )
-        # add padding to the tab names
-        style.configure("TNotebook.Tab", padding=[8, 4])
-        # Skip these for classic theme or macOS
-        if theme != "classic" and sys.platform != "darwin":
-            # remove Notebook.focus from the Notebook.Tab layout tree to avoid an ugly dotted line
-            # on tab selection. We fold the Notebook.focus children into Notebook.padding children.
-            original = style.layout("TNotebook.Tab")
-            sublayout = original[0][1]["children"][0][1]
-            sublayout["children"] = sublayout["children"][0][1]["children"]
-            style.layout("TNotebook.Tab", original)
-            # remove Checkbutton.focus dotted line from checkbuttons
-            style.configure("TCheckbutton", padding=0)
-            original = style.layout("TCheckbutton")
-            sublayout = original[0][1]["children"]
-            sublayout[1] = sublayout[1][1]["children"][0]
-            del original[0][1]["children"][1]
-            style.layout("TCheckbutton", original)
-        # label style - green, yellow and red text
-        style.configure("green.TLabel", foreground="green")
-        style.configure("yellow.TLabel", foreground="goldenrod")
-        style.configure("red.TLabel", foreground="red")
-        # fonts storage
-        self._fonts: dict[str, Font] = {}
-        # end of style changes
-
-        root_frame = ttk.Frame(root, padding=8)
-        root_frame.grid(column=0, row=0, sticky="nsew")
-        root.rowconfigure(0, weight=1)
-        root.columnconfigure(0, weight=1)
         # Notebook
-        self.tabs = Notebook(self, root_frame)
-        # Tray icon - place after notebook so it draws on top of the tabs space
-        self.tray = TrayIcon(self, root_frame)
+        self.tabs = Notebook(self, window)
+        # Tray icon - the minimize button is placed in the corner of the tab bar
+        self.tray = TrayIcon(self, self.tabs.widget)
         # Main tab
-        main_frame = ttk.Frame(root_frame, padding=8)
+        main_frame = QWidget()
+        main_layout = QGridLayout(main_frame)
+        main_layout.setContentsMargins(8, 8, 8, 8)
         self.tabs.add_tab(main_frame, name=_("gui", "tabs", "main"))
-        self.status = StatusBar(self, main_frame)
-        self.websockets = WebsocketStatus(self, main_frame)
-        self.login = LoginForm(self, main_frame)
-        self.progress = CampaignProgress(self, main_frame)
-        self.output = ConsoleOutput(self, main_frame)
-        self.channels = ChannelList(self, main_frame)
+        self.status = StatusBar(self, main_frame, main_layout)
+        self.websockets = WebsocketStatus(self, main_frame, main_layout)
+        self.login = LoginForm(self, main_frame, main_layout)
+        self.progress = CampaignProgress(self, main_frame, main_layout)
+        self.output = ConsoleOutput(self, main_frame, main_layout)
+        self.channels = ChannelList(self, main_frame, main_layout)
         # Inventory tab
-        inv_frame = ttk.Frame(root_frame, padding=8)
+        inv_frame = QWidget()
         self.inv = InventoryOverview(self, inv_frame)
         self.tabs.add_tab(inv_frame, name=_("gui", "tabs", "inventory"))
         # Settings tab
-        settings_frame = ttk.Frame(root_frame, padding=8)
+        settings_frame = QWidget()
         self.settings = SettingsPanel(self, settings_frame)
         self.tabs.add_tab(settings_frame, name=_("gui", "tabs", "settings"))
         # Help tab
-        help_frame = ttk.Frame(root_frame, padding=8)
+        help_frame = QWidget()
         self.help = HelpTab(self, help_frame)
         self.tabs.add_tab(help_frame, name=_("gui", "tabs", "help"))
-        # clamp minimum window size (update geometry first)
-        root.update_idletasks()
-        root.minsize(width=root.winfo_reqwidth(), height=root.winfo_reqheight())
+        window.resize(window.sizeHint())
         # register logging handler
-        self._handler = _TKOutputHandler(self)
+        self._handler = _GUIOutputHandler(self)
         self._handler.setFormatter(OUTPUT_FORMATTER)
         logger = logging.getLogger("TwitchDrops")
         logger.addHandler(self._handler)
         if (logging_level := logger.getEffectiveLevel()) < logging.ERROR:
             self.print(f"Logging level: {logging.getLevelName(logging_level)}")
-        # gracefully handle Windows shutdown closing the application
+        # gracefully handle the system shutdown or logout closing the application
+        self._app.commitDataRequest.connect(self._session_end)
+        self._app.aboutToQuit.connect(lambda: self.close())
         if sys.platform == "win32":
-            # NOTE: this root.update() is required for the below to work - don't remove
-            root.update()
-            self._message_map = {
-                # window close request
-                win32con.WM_CLOSE: self.close,
-                # shutdown request
-                win32con.WM_QUERYENDSESSION: self.close,
-            }
-            # This hooks up the wnd_proc function as the message processor for the root window.
-            self.old_wnd_proc = win32gui.SetWindowLong(
-                self._handle, win32con.GWL_WNDPROC, self.wnd_proc
-            )
-            # This ensures all of this works when the application is withdrawn or iconified
+            # This ensures Windows waits for the closing sequence when shutting down,
+            # even if the window is hidden in the tray.
             ctypes.windll.user32.ShutdownBlockReasonCreate(
-                self._handle, ctypes.c_wchar_p(_("gui", "status", "exiting"))
+                int(window.winId()), ctypes.c_wchar_p(_("gui", "status", "exiting"))
             )
             # DEV NOTE: use this to remove the reason in the future
-            # ctypes.windll.user32.ShutdownBlockReasonDestroy(self._handle)
-        else:
-            # use old-style window closing protocol for non-windows platforms
-            root.protocol("WM_DELETE_WINDOW", self.close)
-            root.protocol("WM_DESTROY_WINDOW", self.close)
-        # Save current theme and apply palette after widgets are created
-        try:
-            self._orig_theme_name = self._style.theme_use()
-        except Exception:
-            self._orig_theme_name = ''
+            # ctypes.windll.user32.ShutdownBlockReasonDestroy(int(window.winId()))
         self.apply_theme(self._twitch.settings.dark_mode)
         # stay hidden in tray if needed, otherwise show the window when everything's ready
-        if self._twitch.settings.tray and sys.platform != "darwin":
-            # NOTE: this starts the tray icon thread
-            self._root.after_idle(self.tray.minimize)
+        if self._twitch.settings.tray and sys.platform != "darwin" and self.tray.available():
+            self.tray.minimize()
         else:
-            self._root.after_idle(self._root.deiconify)
+            window.show()
 
-    # https://stackoverflow.com/questions/56329342/tkinter-treeview-background-tag-not-working
-    def _fixed_map(self, option):
-        # Fix for setting text colour for Tkinter 8.6.9
-        # From: https://core.tcl.tk/tk/info/509cafafae
-        #
-        # Returns the style map for 'option' with any styles starting with
-        # ('!disabled', '!selected', ...) filtered out.
-
-        # style.map() returns an empty list for missing options, so this
-        # should be future-safe.
-        return [
-            elm for elm in self._style.map("Treeview", query_opt=option)
-            if elm[:2] != ("!disabled", "!selected")
-        ]
-
-    def wnd_proc(self, hwnd, msg, w_param, l_param):
-        """
-        This function serves as a message processor for all messages sent
-        to the application by Windows.
-        """
-        if msg == win32con.WM_DESTROY:
-            win32api.SetWindowLong(self._handle, win32con.GWL_WNDPROC, self.old_wnd_proc)
-        if msg in self._message_map:
-            return self._message_map[msg](w_param, l_param)
-        return win32gui.CallWindowProc(self.old_wnd_proc, hwnd, msg, w_param, l_param)
-
-    @cached_property
-    def _handle(self) -> int:
-        return int(self._root.wm_frame(), 16)
+    def _session_end(self, session_manager: QSessionManager) -> None:
+        if sys.platform == "win32" and session_manager.allowsInteraction():
+            # Ask Windows to wait, so that the closing sequence can finish and save everything.
+            # The shutdown block reason set above is shown to the user meanwhile.
+            session_manager.cancel()
+        self.close()
 
     @property
     def running(self) -> bool:
@@ -2379,10 +2126,13 @@ class GUIManager:
         # In Python 3.11, we need to explicitly wrap awaitables
         tasks = [asyncio.ensure_future(coro), asyncio.ensure_future(self._close_requested.wait())]
         done: set[asyncio.Task[Any]]
-        pending: set[asyncio.Task[Any]]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
+        try:
+            done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # NOTE: asyncio.wait doesn't cancel the tasks if we get cancelled ourselves,
+            # so make sure none of them are left behind. Cancelling done tasks is a no-op.
+            for task in tasks:
+                task.cancel()
         if self._close_requested.is_set():
             raise ExitRequest()
         return await next(iter(done))
@@ -2393,7 +2143,6 @@ class GUIManager:
     def start(self):
         if self._poll_task is None:
             self._poll_task = asyncio.create_task(self._poll())
-        # self.progress.start_timer()
 
     def stop(self):
         self.progress.stop_timer()
@@ -2403,30 +2152,19 @@ class GUIManager:
 
     async def _poll(self):
         """
-        This runs the Tkinter event loop via asyncio instead of calling mainloop.
-        0.05s gives similar performance and CPU usage.
+        This runs the Qt event processing via asyncio instead of calling QApplication.exec.
+        0.05s gives good responsiveness with a low CPU usage.
         Not ideal, but the simplest way to avoid threads, thread safety,
         loop.call_soon_threadsafe, futures and all of that.
-
-        Uses TKINTER_DONT_WAIT to prevent Tcl/Tk from hanging inside native
-        system calls (e.g. X11/Wayland input contexts) during heavy UI redraws.
         """
-        do_one_event = self._root.dooneevent
-        # TKINTER_DONT_WAIT (1 << 1) tells Tcl to return immediately
-        # if no events are ready in the queue.
-        DONT_WAIT = 1 << 1
-
+        process_events = self._app.processEvents
+        send_posted_events = QCoreApplication.sendPostedEvents
+        deferred_delete = QEvent.Type.DeferredDelete.value
         while True:
-            try:
-                # Drain pending Tk events non-blockingly
-                while do_one_event(DONT_WAIT):
-                    pass
-            except tk.TclError:
-                # Root window was destroyed
-                break
-            await asyncio.sleep(0.05)
-
-        self._poll_task = None
+            process_events()
+            # processEvents doesn't handle deleteLater calls, so flush them here
+            send_posted_events(None, deferred_delete)
+            await asyncio.sleep(self.POLL_INTERVAL)
 
     def close(self, *args) -> int:
         """
@@ -2444,11 +2182,18 @@ class GUIManager:
         """
         self.tray.stop()
         logging.getLogger("TwitchDrops").removeHandler(self._handler)
-        self._root.destroy()
+        self._window.allow_close = True
+        self._window.close()
+        # let the window disappear, since the event processing has already been stopped
+        self._app.processEvents()
 
-    def unfocus(self, event):
+    def clear_focus(self):
+        if (widget := self._app.focusWidget()) is not None:
+            widget.clearFocus()
+
+    def unfocus(self):
         # support pressing ESC to unfocus
-        self._root.focus_set()
+        self.clear_focus()
         self.channels.clear_selection()
         self.settings.clear_selection()
 
@@ -2458,9 +2203,9 @@ class GUIManager:
 
     def grab_attention(self, *, sound: bool = True):
         self.tray.restore()
-        self._root.focus_set()
+        self._window.activateWindow()
         if sound:
-            self._root.bell()
+            QApplication.beep()
 
     def set_games(self, games: set[Game]) -> None:
         self.settings.set_games(games)
@@ -2480,232 +2225,31 @@ class GUIManager:
         # print to our custom output
         self.output.print(message)
 
-    def _set_title_bar_color(self, color: int) -> None:
-        """
-        Set the Windows title bar color to match the theme.
-        Only works on Windows with DWM enabled.
-
-        Args:
-            color: ARGB color value (e.g., 0x001E1E1E for dark gray).
-        """
-        if sys.platform != "win32":
-            return
-        # DWMWA_CAPTION_COLOR = 35
-        DWMWA_CAPTION_COLOR = 35
-        hwnd = self._root.winfo_id()
-        frame_hwnd = ctypes.windll.user32.GetParent(hwnd)
-        color_value = ctypes.c_int(color)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            frame_hwnd,
-            DWMWA_CAPTION_COLOR,
-            ctypes.byref(color_value),
-            ctypes.sizeof(ctypes.c_int),
-        )
-
     def apply_theme(self, dark: bool) -> None:
         """
-        Apply dark/light palette to ttk styles and Tk widgets in a minimal, non-invasive way.
+        Switches between the native look (light) and a dark palette.
         """
-        # Palette
+        app = self._app
+        style_hints = QGuiApplication.styleHints()
         if dark:
-            # Switch to a configurable ttk theme for better color control
-            if sys.platform != "darwin" and self._style.theme_use() != "clam":
-                self._style.theme_use("clam")
-            bg = "#1e1e1e"
-            fg = "#e6e6e6"
-            sel_bg = "#094771"
-            sel_fg = "#ffffff"
-            link = "#4ea3ff"
-            surface = "#252525"
-            header = "#2a2a2a"
-            fieldbg = "#2b2b2b"
-            border = "#3c3c3c"
-            muted = "#b3b3b3"
-            accent = "#0d99ff"
+            # Let the platform know about the dark mode, so that it can adjust things like
+            # the window's title bar. Fusion with a dark palette makes it look the same everywhere.
+            style_hints.setColorScheme(Qt.ColorScheme.Dark)
+            if app.style().name().lower() != "fusion":
+                app.setStyle(QStyleFactory.create("Fusion"))
+            app.setPalette(dark_palette())
         else:
-            # Restore original theme if we changed it
-            if getattr(self, "_orig_theme_name", '') and self._style.theme_use() == "clam":
-                self._style.theme_use(self._orig_theme_name)
-            # Use platform defaults but ensure toggling back is readable
-            bg = "#f0f0f0"
-            fg = "#000000"
-            sel_bg = "#cce5ff"
-            sel_fg = "#000000"
-            link = "blue"
-            surface = "#ffffff"
-            header = "#eeeeee"
-            fieldbg = "#ffffff"
-            border = "#cccccc"
-            muted = "#404040"
-            accent = "#0a84ff"
-
-        # Setting theme for macOS
-        if sys.platform == "darwin":
-            app = AppKit.NSApplication.sharedApplication()
-            if dark:
-                appearance = AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua)
-            else:
-                appearance = AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameAqua)
-            app.setAppearance_(appearance)
-
-        s = self._style
-        # Fonts
-        default_font = nametofont("TkDefaultFont")
-        self._fonts["default"] = default_font
-        # Font - button style with a larger font
-        self._fonts["large"] = default_font.copy()
-        self._fonts["large"].config(size=10)
-        s.configure("Large.TButton", font=self._fonts["large"])
-        # Font - button style for sorting arrows
-        self._fonts["arrow"] = default_font.copy()
-        self._fonts["arrow"].config(size=16)
-        s.configure("Arrow.TButton", font=self._fonts["arrow"])
-        s.configure("Arrow.TButton", padding=-4)  # reduce padding on arrow buttons
-        # Font - label style that mimics links
-        self._fonts["underlined"] = default_font.copy()
-        self._fonts["underlined"].config(underline=True)
-        s.configure("Link.TLabel", font=self._fonts["underlined"], foreground=link)
-        # Font - label style with a monospace font
-        self._fonts["monospaced"] = default_font.copy()
-        self._fonts["monospaced"].config(family="Courier New", size=10)
-        s.configure("MS.TLabel", font=self._fonts["monospaced"])
-
-        # Base containers and labels
-        s.configure("TFrame", background=bg, foreground=fg)
-        s.configure("TLabel", background=bg, foreground=fg)
-        s.configure("TLabelframe", background=bg, foreground=fg)
-        s.configure("TLabelframe.Label", background=bg, foreground=fg)
-        # Buttons and checks
-        s.configure("TButton", background=surface, foreground=fg, bordercolor=border)
-        s.map(
-            "TButton",
-            background=[("active", header), ("pressed", border)],
-            foreground=[("disabled", muted)],
-        )
-        s.configure(
-            "TCheckbutton",
-            background=bg,
-            foreground=fg,
-            focuscolor=bg,
-            bordercolor=border,
-        )
-        s.map(
-            "TCheckbutton",
-            # Remove hover visuals by mapping active/pressed to the base background
-            background=[
-                ("active", bg),
-                ("pressed", bg),
-            ],
-            foreground=[("disabled", muted)],
-            indicatorcolor=[
-                ("selected", accent if dark else fg),
-                ("!selected", border),
-            ],
-        )
-        # Notebook
-        s.configure("TNotebook", background=bg, bordercolor=border)
-        s.configure("TNotebook.Tab", background=surface, foreground=fg, bordercolor=border)
-        s.map(
-            "TNotebook.Tab",
-            background=[("selected", header), ("active", header)],
-            foreground=[("disabled", muted)],
-        )
-        # Entries/Combos
-        s.configure(
-            "TEntry", fieldbackground=fieldbg, background=fieldbg, foreground=fg, insertcolor=fg
-        )
-        s.configure(
-            "TCombobox", fieldbackground=fieldbg, background=fieldbg, foreground=fg, arrowcolor=fg
-        )
-        # Ensure readability for readonly comboboxes (Language, Priority mode)
-        s.map(
-            "TCombobox",
-            foreground=[("readonly", fg), ("disabled", muted)],
-            fieldbackground=[("readonly", fieldbg)],
-            background=[("readonly", fieldbg)],
-            arrowcolor=[("readonly", fg)],
-        )
-        s.map("TEntry", foreground=[("disabled", muted)])
-        # Treeview
-        s.configure(
-            "Treeview",
-            background=surface,
-            fieldbackground=surface,
-            foreground=fg,
-            bordercolor=border,
-        )
-        s.map(
-            "Treeview",
-            background=[("selected", sel_bg)],
-            foreground=[("selected", sel_fg)],
-        )
-        s.configure("Treeview.Heading", background=header, foreground=fg, bordercolor=border)
-        # Progressbar
-        s.configure("TProgressbar", background=accent, troughcolor=surface)
-        # Scrollbars
-        s.configure(
-            "Vertical.TScrollbar",
-            background=surface,
-            troughcolor=bg,
-            arrowcolor=fg,
-            bordercolor=border,
-        )
-        s.configure(
-            "Horizontal.TScrollbar",
-            background=surface,
-            troughcolor=bg,
-            arrowcolor=fg,
-            bordercolor=border,
-        )
-
-        # Pure Tk widgets
-        # Console text
-        self.output.configure_theme(bg=surface, fg=fg, sel_bg=sel_bg, sel_fg=sel_fg)
-        # Listboxes
-        self.settings._priority_list.configure_theme(
-            bg=surface, fg=fg, sel_bg=sel_bg, sel_fg=sel_fg
-        )
-        self.settings._exclude_list.configure_theme(
-            bg=surface, fg=fg, sel_bg=sel_bg, sel_fg=sel_fg
-        )
-        # Inventory canvas
-        self.inv.configure_theme(bg=bg)
-
-        # Tk option database for selection/popup list readability (affects Tk-backed widgets)
-        # Global selection colors and listbox defaults (covers Combobox dropdown)
-        self._root.option_add("*selectBackground", sel_bg)
-        self._root.option_add("*selectForeground", sel_fg)
-        # Combobox dropdown list (Tk Listbox)
-        for key in (
-            "*TCombobox*Listbox.background",
-            "*TCombobox*Listbox.Background",
-            "*Listbox.background",
-        ):
-            self._root.option_add(key, surface)
-        for key in (
-            "*TCombobox*Listbox.foreground",
-            "*TCombobox*Listbox.Foreground",
-            "*Listbox.foreground",
-        ):
-            self._root.option_add(key, fg)
-        for key in (
-            "*TCombobox*Listbox.selectBackground",
-            "*Listbox.selectBackground",
-        ):
-            self._root.option_add(key, sel_bg)
-        for key in (
-            "*TCombobox*Listbox.selectForeground",
-            "*Listbox.selectForeground",
-        ):
-            self._root.option_add(key, sel_fg)
-
-        # Set Windows title bar color to match dark theme
-        if dark:
-            # Use dark gray color 0x001E1E1E (ARGB format, matches bg color #1e1e1e)
-            self._set_title_bar_color(0x001E1E1E)
-        else:
-            # Reset to system default title bar color
-            self._set_title_bar_color(0xFFFFFFFF)
+            style_hints.setColorScheme(Qt.ColorScheme.Light)
+            if app.style().name().lower() != self._orig_style_name.lower():
+                style: QStyle | None = QStyleFactory.create(self._orig_style_name)
+                if style is not None:
+                    app.setStyle(style)
+            app.setPalette(self._orig_palette)
+        # Status colors depend on the palette
+        for widget in self._window.findChildren(QWidget):
+            if widget.property("tone"):
+                apply_tone(widget)
+        self.channels.apply_theme()
 
 
 ###################
@@ -2902,7 +2446,7 @@ if __name__ == "__main__":
             ),
             add=True,
         )
-        gui._root.update()
+        gui._app.processEvents()
         gui.channels.get_selection()
         # Inventory overview
         drop = create_drop(

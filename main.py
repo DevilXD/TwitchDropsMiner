@@ -7,7 +7,6 @@ from multiprocessing import freeze_support
 if __name__ == "__main__":
     freeze_support()
     import io
-    import os
     import sys
     import signal
     import asyncio
@@ -15,19 +14,20 @@ if __name__ == "__main__":
     import argparse
     import warnings
     import traceback
-    import tkinter as tk
-    from tkinter import messagebox
     from typing import NoReturn, TYPE_CHECKING
 
     import truststore
     truststore.inject_into_ssl()
+
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
     from translate import _
     from twitch import Twitch
     from settings import Settings
     from version import __version__
     from exceptions import CaptchaRequired
-    from utils import lock_file, resource_path, set_root_icon
+    from utils import lock_file, resource_path
     from constants import LOGGING_LEVELS, SELF_PATH, FILE_FORMATTER, LOG_PATH, LOCK_PATH
 
     if TYPE_CHECKING:
@@ -40,11 +40,6 @@ if __name__ == "__main__":
 
     if sys.version_info < (3, 10):
         raise RuntimeError("Python 3.10 or higher is required")
-
-    # Suppress X11 Input Method registration on Linux to prevent
-    # XWayland/Mutter lockups during heavy Tkinter layout updates.
-    if sys.platform.startswith("linux") and "XMODIFIERS" not in os.environ:
-        os.environ["XMODIFIERS"] = "@im=none"
 
     class Parser(argparse.ArgumentParser):
         def __init__(self, *args, **kwargs) -> None:
@@ -59,7 +54,7 @@ if __name__ == "__main__":
             try:
                 super().exit(status, message)  # sys.exit(2)
             finally:
-                messagebox.showerror("Argument Parser Error", self._message.getvalue())
+                QMessageBox.critical(None, "Argument Parser Error", self._message.getvalue())
 
     class ParsedArgs(argparse.Namespace):
         _verbose: int
@@ -96,13 +91,11 @@ if __name__ == "__main__":
             return logging.NOTSET
 
     # handle input parameters
-    # NOTE: parser output is shown via message box
-    # we also need a dummy invisible window for the parser
-    root = tk.Tk()
-    root.overrideredirect(True)
-    root.withdraw()
-    set_root_icon(root, resource_path("icons/pickaxe.ico"))
-    root.update()
+    # NOTE: parser output is shown via message box, so the application has to exist already.
+    # The GUI reuses this application instance later on.
+    # Qt doesn't get the command line arguments, all of them are handled by the parser below.
+    app = QApplication([sys.argv[0]])
+    app.setWindowIcon(QIcon(str(resource_path("icons/pickaxe.ico"))))
     parser = Parser(
         SELF_PATH.name,
         description="A program that allows you to mine timed drops on Twitch.",
@@ -124,15 +117,14 @@ if __name__ == "__main__":
     try:
         settings = Settings(args)
     except Exception:
-        messagebox.showerror(
+        QMessageBox.critical(
+            None,
             "Settings error",
             f"There was an error while loading the settings file:\n\n{traceback.format_exc()}"
         )
         sys.exit(4)
-    # dummy window isn't needed anymore
-    root.destroy()
     # get rid of unneeded objects
-    del root, parser
+    del parser
 
     # client run
     async def main():
