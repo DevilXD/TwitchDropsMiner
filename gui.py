@@ -1322,6 +1322,7 @@ class InventoryOverview:
         # limit (32767 px) with enough campaigns, and Tk would die with BadAlloc.
         self._campaigns: dict[DropsCampaign, CampaignDisplay] = {}
         self._drops: dict[str, ttk.Label] = {}
+        self._update_pending: bool = False
 
     def configure_theme(self, *, bg: str):
         # Canvas background needs manual control
@@ -1377,9 +1378,17 @@ class InventoryOverview:
             status_label.config(text=status_text, foreground=status_color)
             # visibility
             self._update_visibility(campaign)
-        self._canvas_update()
+        self._schedule_canvas_update()
+
+    def _schedule_canvas_update(self) -> None:
+        # Coalesce multiple updates (e.g. many campaigns being added at once)
+        # into a single layout pass, done once Tk becomes idle.
+        if not self._update_pending:
+            self._update_pending = True
+            self._canvas.after_idle(self._canvas_update)
 
     def _canvas_update(self, event: tk.Event[tk.Canvas] | None = None):
+        self._update_pending = False
         self._canvas.update_idletasks()
         # All visible campaigns share the width of the widest one, mirroring the
         # previous single-column grid layout with sticky="nsew".
@@ -1511,7 +1520,7 @@ class InventoryOverview:
             label.grid(column=0, row=1)
         if self._manager.tabs.current_tab() == 1:
             self._update_visibility(campaign)
-            self._canvas_update()
+            self._schedule_canvas_update()
 
     def clear(self) -> None:
         for display in self._campaigns.values():
