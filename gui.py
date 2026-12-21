@@ -1230,6 +1230,8 @@ class Notebook:
 class CampaignDisplay(TypedDict):
     frame: ttk.Frame
     status: ttk.Label
+    item: int
+    visible: bool
 
 
 class InventoryOverview:
@@ -1311,12 +1313,10 @@ class InventoryOverview:
         yscroll.grid(column=1, row=1, sticky="ns")
         self._canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
         self._canvas.bind("<Configure>", self._canvas_update)
-        self._main_frame = ttk.Frame(self._canvas)
         self._canvas.bind(
             "<Enter>", lambda e: self._canvas.bind_all("<MouseWheel>", self._on_mousewheel)
         )
         self._canvas.bind("<Leave>", lambda e: self._canvas.unbind_all("<MouseWheel>"))
-        self._canvas.create_window(0, 0, anchor="nw", window=self._main_frame)
         self._campaigns: dict[DropsCampaign, CampaignDisplay] = {}
         self._drops: dict[str, ttk.Label] = {}
 
@@ -1326,7 +1326,7 @@ class InventoryOverview:
 
     def _update_visibility(self, campaign: DropsCampaign):
         # True if the campaign is supposed to show, False makes it hidden.
-        frame = self._campaigns[campaign]["frame"]
+        display = self._campaigns[campaign]
         not_linked = bool(self._filters["not_linked"].get())
         expired = bool(self._filters["expired"].get())
         excluded = bool(self._filters["excluded"].get())
@@ -1345,9 +1345,9 @@ class InventoryOverview:
             )
             and (finished or not campaign.finished)
         ):
-            frame.grid()
+            display["visible"] = True
         else:
-            frame.grid_remove()
+            display["visible"] = False
 
     def _on_tab_switched(self, event: tk.Event[ttk.Notebook]) -> None:
         if self._manager.tabs.current_tab() == 1:
@@ -1377,8 +1377,20 @@ class InventoryOverview:
         self._canvas_update()
 
     def _canvas_update(self, event: tk.Event[tk.Canvas] | None = None):
+        # one canvas window per campaign: a single frame holding them all would pass
+        # the X11 32767 px pixmap limit and crash with BadAlloc (X_CreatePixmap)
         self._canvas.update_idletasks()
-        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        shown = [d for d in self._campaigns.values() if d["visible"]]
+        width = max((d["frame"].winfo_reqwidth() for d in shown), default=0)
+        y = 0
+        for display in self._campaigns.values():
+            if not display["visible"]:
+                self._canvas.itemconfigure(display["item"], state="hidden")
+                continue
+            self._canvas.coords(display["item"], 0, y + 3)
+            self._canvas.itemconfigure(display["item"], state="normal", width=width)
+            y += display["frame"].winfo_reqheight() + 6
+        self._canvas.configure(scrollregion=(0, 0, width, y))
 
     def _on_mousewheel(self, event: tk.Event[tk.Misc]):
         delta = -1 if event.delta > 0 else 1
@@ -1390,8 +1402,10 @@ class InventoryOverview:
         scroll(delta, "units")
 
     async def add_campaign(self, campaign: DropsCampaign) -> None:
-        campaign_frame = ttk.Frame(self._main_frame, relief="ridge", borderwidth=1, padding=4)
-        campaign_frame.grid(column=0, row=len(self._campaigns), sticky="nsew", pady=3)
+        campaign_frame = ttk.Frame(self._canvas, relief="ridge", borderwidth=1, padding=4)
+        campaign_item = self._canvas.create_window(
+            0, 0, anchor="nw", window=campaign_frame, state="hidden"
+        )
         campaign_frame.rowconfigure(4, weight=1)
         campaign_frame.columnconfigure(1, weight=1)
         campaign_frame.columnconfigure(3, weight=10000)
@@ -1411,6 +1425,8 @@ class InventoryOverview:
         self._campaigns[campaign] = {
             "frame": campaign_frame,
             "status": status_label,
+            "item": campaign_item,
+            "visible": True,
         }
         # Starts / Ends
         MouseOverLabel(
@@ -1494,8 +1510,9 @@ class InventoryOverview:
             self._canvas_update()
 
     def clear(self) -> None:
-        for child in self._main_frame.winfo_children():
-            child.destroy()
+        for display in self._campaigns.values():
+            display["frame"].destroy()
+        self._canvas.delete("all")
         self._drops.clear()
         self._campaigns.clear()
 
