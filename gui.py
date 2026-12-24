@@ -1010,6 +1010,9 @@ class ChannelList:
     def set_watching(self, channel: Channel):
         self.clear_watching()
         iid = channel.iid
+        if iid not in self._channel_map:
+            # the channel list is being reloaded, and the channel isn't on it (yet)
+            return
         self._table.item(iid, tags="watching")
         self._table.see(iid)
 
@@ -1339,8 +1342,9 @@ class InventoryOverview:
             and (campaign.active or upcoming and campaign.upcoming or expired and campaign.expired)
             and (
                 excluded or (
+                    # matches the miner's game selection, where the exclude list always wins
                     campaign.game.name not in self._settings.exclude
-                    and not priority_only or campaign.game.name in self._settings.priority
+                    and (not priority_only or campaign.game.name in self._settings.priority)
                 )
             )
             and (finished or not campaign.finished)
@@ -1548,8 +1552,14 @@ class InventoryOverview:
 def proxy_validate(entry: PlaceholderEntry, settings: Settings) -> bool:
     raw_url = entry.get().strip()
     entry.replace(raw_url)
-    url = URL(raw_url)
-    valid = url.host is not None and url.port is not None
+    try:
+        url = URL(raw_url)
+    except ValueError:
+        # i.e. an invalid port - this has to return a bool,
+        # otherwise Tk turns the validation off for the rest of the session
+        valid = False
+    else:
+        valid = url.host is not None and url.port is not None
     if not valid:
         entry.clear()
         url = URL()
@@ -1990,6 +2000,7 @@ class SettingsPanel:
             self.update_priority_choices()
         else:
             # already there, set the selection on it
+            self._priority_list.selection_clear(0, "end")
             self._priority_list.selection_set(existing_idx)
             self._priority_list.see(existing_idx)
 
@@ -2071,6 +2082,7 @@ class SettingsPanel:
             else:
                 # something went horribly wrong and it's not there after all - just return
                 return
+            self._exclude_list.selection_clear(0, "end")
             self._exclude_list.selection_set(existing_idx)
             self._exclude_list.see(existing_idx)
 
@@ -2380,9 +2392,14 @@ class GUIManager:
         tasks = [asyncio.ensure_future(coro), asyncio.ensure_future(self._close_requested.wait())]
         done: set[asyncio.Task[Any]]
         pending: set[asyncio.Task[Any]]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # NOTE: this also has to happen if we're cancelled while waiting,
+            # because asyncio.wait doesn't cancel the tasks it waits for
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
         if self._close_requested.is_set():
             raise ExitRequest()
         return await next(iter(done))

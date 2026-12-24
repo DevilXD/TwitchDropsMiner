@@ -108,22 +108,26 @@ class ImageCache:
                     except (FileNotFoundError, Image_module.UnidentifiedImageError, OSError):
                         pass
             if image is None:
+                # don't remember the URL if the download failed, so that it's retried next time
+                persist: bool = True
                 try:
                     async with self._twitch.request("GET", url) as response:
                         if response.status != 404:
                             image = Image_module.open(io.BytesIO(await response.read()))
                 except Exception:
-                    pass
+                    # i.e. a connection error, or a server error page instead of the image
+                    persist = False
                 if image is None:
                     # use a blank white image as a fallback
                     image = Image_module.new("RGB", (10, 10), (255, 255, 255))
                 img_hash = self._hash(image)
                 self._images[img_hash] = image
-                image.save(CACHE_PATH / img_hash)
-                self._hashes[url] = {
-                    "hash": img_hash,
-                    "expires": self._new_expires()
-                }
+                if persist:
+                    image.save(CACHE_PATH / img_hash)
+                    self._hashes[url] = {
+                        "hash": img_hash,
+                        "expires": self._new_expires()
+                    }
         # NOTE: If self._hashes ever stops being updated in both above if cases,
         # this will need to be moved
         self._altered = True

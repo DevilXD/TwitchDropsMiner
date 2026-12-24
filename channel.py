@@ -294,10 +294,16 @@ class Channel:
         self._gui_channels.display(self, add=add)
 
     def remove(self):
+        self.cancel_online_check()
+        self._gui_channels.remove(self)
+
+    def cancel_online_check(self):
+        """
+        Cancels a pending ONLINE check started by 'check_online', if there is one.
+        """
         if self._pending_stream_up is not None:
             self._pending_stream_up.cancel()
             self._pending_stream_up = None
-        self._gui_channels.remove(self)
 
     async def get_spade_url(self) -> URLType:
         """
