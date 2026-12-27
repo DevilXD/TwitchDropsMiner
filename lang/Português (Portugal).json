@@ -1,0 +1,176 @@
+{
+    "english_name": "Portuguese (Portugal)",
+    "status": {
+        "terminated": "\nAplicação terminada.\nFecha a janela para sair da aplicação.",
+        "watching": "A ver: {channel}",
+        "goes_online": "{channel} ficou ONLINE, a mudar...",
+        "goes_offline": "{channel} ficou OFFLINE, a mudar...",
+        "claimed_drop": "Drop resgatado: {drop}",
+        "no_channel": "Não há canais disponíveis para ver. A aguardar um canal ONLINE...",
+        "no_campaign": "Não há campanhas ativas para minerar drops. A aguardar uma campanha ativa..."
+    },
+    "login": {
+        "unexpected_content": "Foi devolvido um tipo de conteúdo inesperado, normalmente por causa de um redirecionamento. Tens de iniciar sessão para ter acesso à Internet?",
+        "browser": {
+            "startup": "A abrir o navegador...",
+            "login_to_complete": "Conclui o início de sessão manualmente, carregando novamente no botão Iniciar sessão.",
+            "no_token": "Não foi possível encontrar nenhum token de autorização.",
+            "closed_window": "A janela do navegador foi fechada antes de o início de sessão ser concluído.",
+            "not_found": "Não foi encontrado nenhum navegador compatível. Instala um navegador compatível (Chrome, Edge ou Brave) e tenta novamente."
+        },
+        "error_code": "Código de erro do início de sessão: {error_code}",
+        "incorrect_login_pass": "Nome de utilizador ou palavra-passe incorretos.",
+        "incorrect_email_code": "Código do email incorreto.",
+        "incorrect_twofa_code": "Código 2FA incorreto.",
+        "email_code_required": "É necessário o código do email. Verifica o teu email.",
+        "twofa_code_required": "É necessário o token 2FA."
+    },
+    "error": {
+        "captcha": "A tua tentativa de início de sessão foi recusada pelo CAPTCHA.\nTenta novamente daqui a mais de 12 horas.",
+        "site_down": "A Twitch está em baixo, a tentar novamente daqui a {seconds} segundos...",
+        "no_connection": "Não é possível ligar à Twitch, a tentar novamente daqui a {seconds} segundos... ({url})"
+    },
+    "gui": {
+        "output": "Saída",
+        "status": {
+            "name": "Estado",
+            "idle": "Em espera",
+            "exiting": "A sair...",
+            "terminated": "Terminado",
+            "cleanup": "A limpar os canais...",
+            "gathering": "A recolher os canais...",
+            "switching": "A mudar de canal...",
+            "fetching_inventory": "A obter o inventário...",
+            "fetching_campaigns": "A obter as campanhas...",
+            "adding_campaigns": "A adicionar as campanhas ao inventário... {counter}"
+        },
+        "tabs": {
+            "main": "Principal",
+            "inventory": "Inventário",
+            "settings": "Definições",
+            "help": "Ajuda"
+        },
+        "tray": {
+            "notification_title": "Drop minerado",
+            "minimize": "Minimizar para a área de notificação",
+            "show": "Mostrar",
+            "quit": "Sair"
+        },
+        "login": {
+            "name": "Início de sessão",
+            "labels": "Estado:\nID de utilizador:",
+            "logged_in": "Sessão iniciada",
+            "logged_out": "Sessão terminada",
+            "logging_in": "A iniciar sessão...",
+            "required": "É necessário iniciar sessão",
+            "request": "Inicia sessão para continuar.",
+            "username": "Nome de utilizador",
+            "password": "Palavra-passe",
+            "twofa_code": "Código 2FA (opcional)",
+            "button": "Iniciar sessão"
+        },
+        "websocket": {
+            "name": "Estado do WebSocket",
+            "websocket": "WebSocket #{id}:",
+            "initializing": "A inicializar...",
+            "connected": "Ligado",
+            "disconnected": "Desligado",
+            "connecting": "A ligar...",
+            "disconnecting": "A desligar...",
+            "reconnecting": "A ligar novamente..."
+        },
+        "progress": {
+            "name": "Progresso da campanha",
+            "drop": "Drop:",
+            "game": "Jogo:",
+            "campaign": "Campanha:",
+            "remaining": "Faltam {time}",
+            "drop_progress": "Progresso:",
+            "campaign_progress": "Progresso:"
+        },
+        "channels": {
+            "name": "Canais",
+            "switch": "Mudar",
+            "online": "ONLINE  ✔",
+            "pending": "OFFLINE ⏳",
+            "offline": "OFFLINE ❌",
+            "headings": {
+                "channel": "Canal",
+                "status": "Estado",
+                "game": "Jogo",
+                "viewers": "Espectadores"
+            }
+        },
+        "inventory": {
+            "filter": {
+                "name": "Filtro",
+                "show": "Mostrar:",
+                "not_linked": "Não associadas",
+                "upcoming": "Futuras",
+                "expired": "Expiradas",
+                "excluded": "Excluídas",
+                "finished": "Concluídas",
+                "refresh": "Atualizar"
+            },
+            "status": {
+                "linked": "Associada ✔",
+                "not_linked": "Não associada ❌",
+                "active": "Ativa ✔",
+                "upcoming": "Futura ⏳",
+                "expired": "Expirada ❌",
+                "claimed": "Resgatado ✔",
+                "ready_to_claim": "Pronto a resgatar ⏳"
+            },
+            "starts": "Começa: {time}",
+            "ends": "Termina: {time}",
+            "allowed_channels": "Canais permitidos:",
+            "all_channels": "Todos",
+            "and_more": "e mais {amount}...",
+            "percent_progress": "{percent} de {minutes} minutos",
+            "minutes_progress": "{minutes} minutos"
+        },
+        "settings": {
+            "general": {
+                "name": "Geral",
+                "autostart": "Iniciar automaticamente: ",
+                "tray": "Iniciar automaticamente na área de notificação: ",
+                "tray_notifications": "Notificações na área de notificação: ",
+                "dark_mode": "Modo escuro: ",
+                "priority_mode": "Modo de prioridade: ",
+                "proxy": "Proxy (é preciso reiniciar):"
+            },
+            "advanced": {
+                "name": "Avançado",
+                "warning": "Aviso!",
+                "warning_text": "Estas opções vão fazer com que o miner funcione mal.\nSe tiveres algum problema, confirma que todas estas opções estão desativadas.",
+                "enable_badges_emotes": "Ativar o suporte parcial para emblemas e emotes: ",
+                "available_drops_check": "Ativar a verificação extra de drops disponíveis: "
+            },
+            "priority_modes": {
+                "priority_only": "Só a lista de prioridade",
+                "ending_soonest": "A terminar mais cedo",
+                "low_availability": "Menor disponibilidade primeiro"
+            },
+            "game_name": "Nome do jogo",
+            "priority": "Prioridade",
+            "exclude": "Excluir",
+            "reload": "Recarregar",
+            "reload_text": "A maioria das alterações precisa de recarregar para ter efeito imediato: "
+        },
+        "help": {
+            "links": {
+                "name": "Links úteis",
+                "inventory": "Ver o inventário da Twitch",
+                "campaigns": "Ver todas as campanhas e gerir as contas associadas"
+            },
+            "how_it_works": "Como funciona",
+            "how_it_works_text": "De poucos em poucos segundos, a aplicação finge que está a ver uma determinada transmissão, obtendo os metadados da transmissão. Isto basta para fazer avançar os drops. Repara que assim não é preciso transferir nenhum vídeo nem áudio da transmissão. Para manter atualizado o estado (ONLINE ou OFFLINE) dos canais, é criada uma ligação WebSocket que recebe eventos sobre as transmissões que começam ou terminam e atualizações sobre o número atual de espectadores.",
+            "getting_started": "Primeiros passos",
+            "getting_started_text": "1. Inicia sessão na aplicação.\n2. Confirma que a tua conta da Twitch está associada a todas as campanhas que queres minerar.\n3. Se quiseres minerar tudo o que for possível, muda o Modo de prioridade para qualquer opção que não seja \"Só a lista de prioridade\" e carrega em \"Recarregar\".\n4. Se quiseres minerar primeiro jogos específicos, usa a lista \"Prioridade\" para criar uma lista ordenada com os jogos que escolheres. A aplicação tenta minerar primeiro os jogos do topo da lista e só depois os que estão mais abaixo.\n5. Mantém o \"Modo de prioridade\" em \"Só a lista de prioridade\" para não minerar jogos que não estão na lista de prioridade. Ou não - a escolha é tua.\n6. Usa a lista \"Excluir\" para indicar à aplicação os jogos que nunca devem ser minerados.\n7. Se alterares o conteúdo de qualquer uma das listas ou o \"Modo de prioridade\", tens de carregar em \"Recarregar\" para as alterações terem efeito.",
+            "invalidate": {
+                "button": "Invalidar",
+                "text": "Invalidar o token de autenticação (terminar sessão):"
+            }
+        }
+    }
+}

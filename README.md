@@ -171,6 +171,7 @@ placed past the period character at the end.
 @biroman -  For the entirety of the Norwegian (Norsk) translation.  
 @Patriot99 - For the Polish (Polski) translation and revisions (co-authored with @DevilXD).  
 @zarigata - For the entirety of the Portuguese (Português) translation.  
+@GuilhermePintao - For the entirety of the European Portuguese (Português (Portugal)) translation.  
 @Sergo1217 - For the entirety of the Russian (Русский) translation.  
 @kilroy98, @flamesv - For the Russian (Русский) translation corrections and revisions.  
 @Shofuu - For the entirety of the Spanish (Español) translation and revisions.  
