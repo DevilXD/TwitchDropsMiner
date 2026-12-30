@@ -79,6 +79,16 @@ class SkipExtraJsonDecoder(json.JSONDecoder):
 SAFE_LOADS = lambda s: json.loads(s, cls=SkipExtraJsonDecoder)
 
 
+def _fill_missing_cookie_attributes(cookie_jar: aiohttp.CookieJar) -> None:
+    # NOTE: aiohttp's CookieJar.save() reads every reserved morsel attribute
+    # through __getitem__. Cookies restored from a legacy pickle file written
+    # by an older Python version lack the `partitioned` attribute added in
+    # Python 3.14, which makes saving the jar raise KeyError.
+    for morsel in cookie_jar:
+        for attr in morsel._reserved:
+            morsel.setdefault(attr, "")
+
+
 class _AuthState:
     def __init__(self, twitch: Twitch):
         self._twitch: Twitch = twitch
@@ -547,6 +557,7 @@ class Twitch:
         try:
             if COOKIES_PATH.exists():
                 cookie_jar.load(COOKIES_PATH)
+                _fill_missing_cookie_attributes(cookie_jar)
         except Exception:
             # if loading in the cookies file ends up in an error, just ignore it
             # clear the jar, just in case
